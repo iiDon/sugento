@@ -13,6 +13,7 @@ type Handler = fn(&[String]) -> Option<i32>;
 
 const SWITCHES: &[(&str, Handler)] = &[
     ("--check-worktree", check_worktree),
+    ("--crash-probe", crash_probe),
     ("--guard-probe", guard_probe),
     ("--mail-once", mail_once),
 ];
@@ -24,6 +25,69 @@ pub fn run(args: &[String]) -> Option<i32> {
         .find(|(name, _)| args.iter().any(|a| a == name))?;
     crate::store::enter_test_only_switch();
     handler(args)
+}
+
+/// `sugento --crash-probe <access|abort|handover> <folder>`: sets up the crash records
+/// in the given folder, then crashes on purpose (see tests/crash_probe.rs).
+/// On Windows `abort` is a fast fail, which no handler in the app sees.
+fn crash_probe(args: &[String]) -> Option<i32> {
+    let at = args.iter().position(|a| a == "--crash-probe")?;
+    let (Some(kind), Some(home)) = (args.get(at + 1), args.get(at + 2)) else {
+        return Some(2);
+    };
+    if !matches!(kind.as_str(), "access" | "abort" | "handover") {
+        return Some(2);
+    }
+    crate::store::use_explicit_test_folder(std::path::Path::new(home));
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        crate::crash::install();
+        // These deliberate faults test our filter and watcher. Do not
+        // wait for a system crash dialog or ask WER to collect a test dump.
+        unsafe {
+            SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX);
+        }
+    }
+    #[cfg(unix)]
+    crate::crash_unix::install();
+    match kind.as_str() {
+        // Let the test rename its private exe while both images are mapped.
+        #[cfg(windows)]
+        "handover" => {
+            let dir = std::path::Path::new(home);
+            if std::fs::write(dir.join("ready"), "ready").is_err() {
+                return Some(1);
+            }
+            for _ in 0..300 {
+                if dir.join("renamed").exists() {
+                    return Some(if crate::crash::stop_watcher() { 0 } else { 1 });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            return Some(1);
+        }
+        // Ask the OS to deliver a fault instead of dereferencing an invalid
+        // Rust pointer (undefined even with write_volatile).
+        #[cfg(windows)]
+        "access" => unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::RaiseException(
+                0xC0000005,
+                1,
+                2,
+                [1usize, 16].as_ptr(), // write at address 16
+            );
+        },
+        #[cfg(unix)]
+        "access" => unsafe {
+            libc::raise(libc::SIGILL);
+        },
+        "abort" => std::process::abort(),
+        _ => return Some(2),
+    }
+    Some(0)
 }
 
 /// Test helper for the guard: a switch that forgets to pass its own folder and
@@ -318,7 +382,12 @@ mod tests {
     #[test]
     fn every_test_only_switch_goes_through_the_guard() {
         let names: Vec<&str> = super::SWITCHES.iter().map(|(name, _)| *name).collect();
-        for name in ["--check-worktree", "--mail-once", "--guard-probe"] {
+        for name in [
+            "--check-worktree",
+            "--crash-probe",
+            "--mail-once",
+            "--guard-probe",
+        ] {
             assert!(names.contains(&name), "{name} is not in SWITCHES");
         }
     }

@@ -189,18 +189,34 @@ pub fn log_line(name: &str, reason: &str) {
     let Some(path) = folder().map(|f| f.join(name)) else {
         return;
     };
-    let reason: String = reason.chars().take(300).collect();
-    let reason = reason.as_str();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let reason = reason.replace(['\r', '\n'], " ");
-    let line = format!("{now} pid={} {reason}", std::process::id());
+    let line = timed_line(std::process::id(), reason);
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<&str> = old.lines().collect();
     lines.push(&line);
     let from = lines.len().saturating_sub(50);
     let _ = std::fs::write(&path, lines[from..].join("\n") + "\n");
+}
+
+fn timed_line(pid: u32, reason: &str) -> String {
+    let reason: String = reason.chars().take(300).collect();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let reason = reason.replace(['\r', '\n'], " ");
+    format!("{now} pid={pid} {reason}")
+}
+
+/// The watcher no longer owns the folder lock. Append once, never rewrite
+/// a snapshot that could erase the next app's start. That app rotates the log.
+#[cfg(windows)]
+pub fn append_line(path: &Path, pid: u32, reason: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(format!("{}\n", timed_line(pid, reason)).as_bytes());
+    }
 }
 
 fn file() -> Option<PathBuf> {

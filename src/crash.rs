@@ -1,19 +1,73 @@
-//! Last-chance Windows logging. No first-chance handler: libraries can
+//! Last-chance Windows crash records. No first-chance handler: libraries can
 //! recover from exceptions, including stack overflow, before they reach us.
+//!
+//! No single layer sees every end, so there are three:
+//! - `unhandled` writes one fixed line to crash.log and asks the watcher for
+//!   a minidump.
+//! - The watcher, this exe started again with `--crash-watch`, waits for the
+//!   app to end and logs its exit code. That is the only trace of a fast fail
+//!   (no handler of ours runs) or a forced end when Windows Error Reporting
+//!   is off. It also writes the dump: `MiniDumpWriteDump` inside the
+//!   crashing process can block on a heap or loader lock that a thread it
+//!   suspended holds, and a separate process is what Microsoft recommends.
+//! - WER's per-user LocalDumps key sends WER's own dump of a fast fail or
+//!   stack overflow to the same folder, on machines where WER is on.
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs::OpenOptions;
-use std::os::windows::io::IntoRawHandle;
-use std::ptr::null_mut;
-use std::sync::Once;
+use std::io::{Read, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Once, OnceLock};
+use windows_sys::Win32::Foundation::{DuplicateHandle, ERROR_SUCCESS, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
+    EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, GetErrorMode, MINIDUMP_EXCEPTION_INFORMATION,
+    MiniDumpNormal, MiniDumpWriteDump, ReadProcessMemory, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+    SetUnhandledExceptionFilter,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_CREATED_NEW_KEY, REG_DWORD, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, RegCloseKey, RegCreateKeyExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, SetThreadStackGuarantee,
+    CREATE_NO_WINDOW, CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, GetCurrentProcessId,
+    GetCurrentThreadId, GetExitCodeProcess, GetProcessId, INFINITE, PROCESS_DUP_HANDLE,
+    PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, SYNCHRONIZATION_SYNCHRONIZE,
+    SetEvent, SetThreadStackGuarantee, WaitForMultipleObjects, WaitForSingleObject,
 };
 
-static LOG: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
+use crate::last_run::{DUMPS, KEEP_DUMPS, ended_line};
+
+/// The first argument that makes this exe the crash watcher.
+pub const WATCH: &str = "--crash-watch";
+/// How long a crashing thread waits for its dump. After that the crash goes
+/// on to Windows, dump or not.
+const DUMP_WAIT_MS: u32 = 10_000;
+
+static LOG: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// Set by a crashing thread: the watcher writes a dump now.
+static ASK: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+/// Set by the watcher when the dump is written. Manual reset, so every
+/// crashing thread is let go.
+static DONE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+/// What the watcher reads from this process for the dump. Its address is
+/// passed on the watcher's command line.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Fault {
+    thread: u32,
+    pointers: u64,
+}
+static mut FAULT: Fault = Fault {
+    thread: 0,
+    pointers: 0,
+};
+
 const TEMPLATE: &[u8] = concat!(
     "code=0x00000000 address=0x0000000000000000 base=0x0000000000000000 tid=0x00000000 pid=0x00000000 version=",
     env!("CARGO_PKG_VERSION"),
@@ -37,13 +91,26 @@ fn install_once() {
     let Some(folder) = crate::store::folder() else {
         return;
     };
-    let Ok(file) = OpenOptions::new()
+    // A parent such as a Node-based terminal passes down an error mode that
+    // turns WER off for its children: no event, no LocalDumps dump.
+    unsafe { SetErrorMode(GetErrorMode() & !SEM_NOGPFAULTERRORBOX) };
+    let dumps = folder.join(DUMPS);
+    let available = std::fs::create_dir_all(&dumps).is_ok();
+    if available {
+        prune(&dumps);
+    }
+    // WER reads LocalDumps per exe name. A dev build (and its crash test)
+    // must not point the installed app's key at its own folder.
+    if available && !cfg!(any(debug_assertions, test)) {
+        register_local_dumps(&dumps);
+    }
+    if let Some(watcher) = start_watcher(&folder) {
+        let _ = WATCHER.set(watcher);
+    }
+    let file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(folder.join("crash.log"))
-    else {
-        return;
-    };
+        .open(folder.join("crash.log"));
     // SAFETY: called once before publishing the buffer. Rust also reserves
     // emergency stack space on threads created by std::thread.
     unsafe {
@@ -52,7 +119,9 @@ fn install_once() {
         hex(&mut line[50..66], &raw const __ImageBase as usize);
         hex(&mut line[88..96], GetCurrentProcessId() as usize);
         LINE = line;
-        LOG.store(file.into_raw_handle(), Ordering::Release);
+        if let Ok(file) = file {
+            LOG.store(file.into_raw_handle(), Ordering::Release);
+        }
         let mut reserve = 32 * 1024;
         SetThreadStackGuarantee(&mut reserve);
         SetUnhandledExceptionFilter(Some(unhandled));
@@ -67,6 +136,168 @@ fn hex(field: &mut [u8], mut value: usize) {
     }
 }
 
+fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
+    text.as_ref().encode_wide().chain([0]).collect()
+}
+
+/// The dump's file name, the same one WER's LocalDumps uses, so a crash
+/// both write leaves one file.
+fn dump_name(pid: u32) -> String {
+    format!("{}.{pid}.dmp", exe_name())
+}
+
+fn exe_name() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.file_name()?.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "sugento.exe".into())
+}
+
+/// Initialize only a new per-user key. Even a partially configured key
+/// may intentionally inherit other values from the global WER settings.
+fn register_local_dumps(dumps: &Path) {
+    let key = wide(format!(
+        "Software\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\{}",
+        exe_name()
+    ));
+    let folder: Vec<u8> = wide(dumps)
+        .iter()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let count = (KEEP_DUMPS as u32).to_le_bytes();
+    let mini = 1u32.to_le_bytes();
+    let mut handle = null_mut();
+    let mut disposition = 0;
+    unsafe {
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            null(),
+            &mut handle,
+            &mut disposition,
+        ) != ERROR_SUCCESS
+        {
+            return;
+        }
+        let set = |name: &str, kind, data: &[u8]| {
+            RegSetValueExW(
+                handle,
+                wide(name).as_ptr(),
+                0,
+                kind,
+                data.as_ptr(),
+                data.len() as u32,
+            )
+        };
+        if disposition == REG_CREATED_NEW_KEY {
+            set("DumpFolder", REG_EXPAND_SZ, &folder);
+            set("DumpCount", REG_DWORD, &count);
+            set("DumpType", REG_DWORD, &mini);
+        }
+        RegCloseKey(handle);
+    }
+}
+
+struct Watcher {
+    child: std::process::Child,
+    stop: OwnedHandle,
+}
+
+static WATCHER: OnceLock<Watcher> = OnceLock::new();
+
+fn event(manual: bool) -> Option<OwnedHandle> {
+    // SAFETY: an unnamed event with one owner on success.
+    let handle = unsafe { CreateEventW(null(), manual.into(), 0, null()) };
+    (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+fn start_watcher(folder: &Path) -> Option<Watcher> {
+    let ask = event(false)?;
+    let done = event(true)?;
+    let stop = event(true)?;
+    let mut child = std::process::Command::new(std::env::current_exe().ok()?)
+        .arg(WATCH)
+        .arg(std::process::id().to_string())
+        .arg((&raw const FAULT as usize).to_string())
+        .arg(folder)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .ok()?;
+
+    // Give the child handles directly. Opening our PID later can miss an
+    // immediate fast fail or wait forever on a different process reusing it.
+    // No inheritable handles leak into other children. EOF aborts a partial setup.
+    let mut pipe = child.stdin.take()?;
+    let me = unsafe { GetCurrentProcess() };
+    let access =
+        PROCESS_SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE;
+    for (source, rights) in [
+        (me, access),
+        (stop.as_raw_handle(), SYNCHRONIZATION_SYNCHRONIZE),
+        (ask.as_raw_handle(), SYNCHRONIZATION_SYNCHRONIZE),
+        (done.as_raw_handle(), EVENT_MODIFY_STATE),
+    ] {
+        let mut remote = null_mut();
+        // SAFETY: both processes and each source handle are live. Only
+        // the child uses the returned handle value, until it exits.
+        if unsafe { DuplicateHandle(me, source, child.as_raw_handle(), &mut remote, rights, 0, 0) }
+            == 0
+        {
+            return None;
+        }
+        pipe.write_all(&(remote as usize).to_ne_bytes()).ok()?;
+    }
+    ASK.store(ask.into_raw_handle(), Ordering::Release);
+    DONE.store(done.into_raw_handle(), Ordering::Release);
+    Some(Watcher { child, stop })
+}
+
+/// The app already recorded a normal end. Release the installer's second
+/// image mapping before giving up the folder lock or returning to Windows.
+pub fn stop_watcher() -> bool {
+    WATCHER.get().is_some_and(|watcher| unsafe {
+        SetEvent(watcher.stop.as_raw_handle());
+        WaitForSingleObject(watcher.child.as_raw_handle(), 2000) == WAIT_OBJECT_0
+    })
+}
+
+/// Windows can terminate the app without returning from the event loop
+/// on sign-out, shutdown or an installer restart. Only a confirmed end
+/// counts: WM_QUERYENDSESSION can still be cancelled.
+pub fn observe_session_end(hwnd: std::num::NonZeroIsize) {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_ENDSESSION;
+
+    unsafe extern "system" fn session(
+        hwnd: HWND,
+        msg: u32,
+        w: WPARAM,
+        l: LPARAM,
+        _: usize,
+        _: usize,
+    ) -> LRESULT {
+        if msg == WM_ENDSESSION && w != 0 {
+            crate::store::log_exit("Windows session ended");
+            stop_watcher();
+        }
+        unsafe { DefSubclassProc(hwnd, msg, w, l) }
+    }
+
+    // Called on the window thread with iced's live HWND. The callback
+    // has process lifetime and owns no per-window data.
+    unsafe {
+        SetWindowSubclass(hwnd.get() as HWND, Some(session), 1, 0);
+    }
+}
+
 extern "C" fn aborted(_: i32) {
     // STATUS_FATAL_APP_EXIT. SIGABRT supplies no exception address.
     record(0x40000015, 0);
@@ -75,6 +306,7 @@ extern "C" fn aborted(_: i32) {
 unsafe extern "system" fn unhandled(p: *const EXCEPTION_POINTERS) -> i32 {
     let fault = unsafe { &*(*p).ExceptionRecord };
     record(fault.ExceptionCode as u32, fault.ExceptionAddress as usize);
+    ask_for_dump(p);
     EXCEPTION_CONTINUE_SEARCH
 }
 
@@ -100,6 +332,178 @@ fn record(code: u32, address: usize) {
     }
 }
 
+/// Atomics, a static and two kernel calls: nothing that takes a lock or the
+/// heap, so it also works on a stack overflow's reserve.
+fn ask_for_dump(pointers: *const EXCEPTION_POINTERS) {
+    let done = DONE.load(Ordering::Acquire);
+    if done.is_null() {
+        return;
+    }
+    // The first crashing thread asks; any other waits too, so the process
+    // does not end while the dump is half written.
+    let ask = ASK.swap(null_mut(), Ordering::AcqRel);
+    unsafe {
+        if !ask.is_null() {
+            FAULT = Fault {
+                thread: GetCurrentThreadId(),
+                pointers: pointers as u64,
+            };
+            SetEvent(ask);
+        }
+        WaitForSingleObject(done, DUMP_WAIT_MS);
+    }
+}
+
+/// When this process is the watcher, runs it and returns its exit code.
+pub fn watcher() -> Option<i32> {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if args.get(1).is_none_or(|first| first != WATCH) {
+        return None;
+    }
+    let Some((pid, fault, folder)) = watch_args(&args[2..]) else {
+        return Some(2);
+    };
+    watch(pid, fault, &folder);
+    Some(0)
+}
+
+fn watch_args(args: &[OsString]) -> Option<(u32, usize, PathBuf)> {
+    let [pid, fault, folder] = args else {
+        return None;
+    };
+    Some((
+        pid.to_str()?.parse().ok()?,
+        fault.to_str()?.parse().ok()?,
+        PathBuf::from(folder),
+    ))
+}
+
+fn watch(pid: u32, fault: usize, folder: &Path) {
+    let mut handles = [0usize; 4];
+    for handle in &mut handles {
+        let mut bytes = [0; size_of::<usize>()];
+        if std::io::stdin().read_exact(&mut bytes).is_err() {
+            return;
+        }
+        *handle = usize::from_ne_bytes(bytes);
+    }
+    let [process, stop, ask, done] = handles;
+    // SAFETY: these handles were duplicated into this process and are
+    // never closed before process exit. The parent is identified by handle.
+    unsafe {
+        if pid == 0 || pid == std::process::id() || GetProcessId(process as HANDLE) != pid {
+            return;
+        }
+        let waits = [process as HANDLE, stop as HANDLE, ask as HANDLE];
+        let mut woke = WaitForMultipleObjects(3, waits.as_ptr(), 0, INFINITE);
+        if woke == WAIT_OBJECT_0 + 2 {
+            // DbgHelp can stall. Keep waiting for the process on this thread
+            // so even a stuck dump cannot keep the watcher alive after exit.
+            let dumps = folder.join(DUMPS);
+            if std::thread::Builder::new()
+                .spawn(move || {
+                    write_dump(process as HANDLE, pid, fault, &dumps);
+                    SetEvent(done as HANDLE);
+                })
+                .is_err()
+            {
+                SetEvent(done as HANDLE);
+            }
+            woke = WaitForMultipleObjects(2, waits.as_ptr(), 0, INFINITE);
+        }
+        let mut code = 0;
+        if woke == WAIT_OBJECT_0 && GetExitCodeProcess(process as HANDLE, &mut code) != 0 {
+            crate::store::append_line(&folder.join("exit.log"), pid, &ended_line(code));
+        }
+    }
+}
+
+unsafe fn write_dump(process: HANDLE, pid: u32, fault: usize, dumps: &Path) {
+    let mut at = Fault {
+        thread: 0,
+        pointers: 0,
+    };
+    let mut read = 0;
+    let ok = unsafe {
+        ReadProcessMemory(
+            process,
+            fault as *const c_void,
+            (&raw mut at).cast(),
+            size_of::<Fault>(),
+            &mut read,
+        )
+    };
+    if ok == 0 || at.pointers == 0 {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dumps);
+    let path = dumps.join(dump_name(pid));
+    let Ok(file) = std::fs::File::create(&path) else {
+        return;
+    };
+    let info = MINIDUMP_EXCEPTION_INFORMATION {
+        ThreadId: at.thread,
+        ExceptionPointers: at.pointers as *mut EXCEPTION_POINTERS,
+        // The pointers are addresses in the crashed process.
+        ClientPointers: 1,
+    };
+    let written = unsafe {
+        MiniDumpWriteDump(
+            process,
+            pid,
+            file.as_raw_handle(),
+            MiniDumpNormal,
+            &info,
+            null(),
+            null(),
+        )
+    };
+    drop(file);
+    if written == 0 {
+        let _ = std::fs::remove_file(path);
+    } else {
+        prune(dumps);
+    }
+}
+
+/// Keeps the newest `KEEP_DUMPS` dumps.
+fn prune(dumps: &Path) {
+    let Ok(entries) = std::fs::read_dir(dumps) else {
+        return;
+    };
+    let prefix = format!("{}.", exe_name());
+    let files = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".dmp"))
+                .is_some_and(|pid| pid.parse::<u32>().is_ok())
+        })
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    for old in crate::last_run::beyond_newest(files, KEEP_DUMPS) {
+        let _ = std::fs::remove_file(old);
+    }
+}
+
+#[test]
+fn pruning_leaves_unrelated_dumps_alone() {
+    let dir = std::env::temp_dir().join(format!("sugento-prune-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    for pid in 1..=7 {
+        std::fs::write(dir.join(dump_name(pid)), b"dump").unwrap();
+    }
+    let unrelated = dir.join("other.exe.1.dmp");
+    std::fs::write(&unrelated, b"other").unwrap();
+    prune(&dir);
+    assert!(unrelated.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_DUMPS + 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn fixed_fields_fit_the_crash_line() {
     let mut line = TEMPLATE.to_vec();
@@ -109,4 +513,19 @@ fn fixed_fields_fit_the_crash_line() {
     hex(&mut line[73..81], 42);
     hex(&mut line[88..96], 10);
     assert_eq!(line, concat!("code=0xc0000005 address=0x0000000000000abc base=0x0000000000000100 tid=0x0000002a pid=0x0000000a version=", env!("CARGO_PKG_VERSION"), "\n").as_bytes());
+}
+
+#[test]
+fn watcher_arguments_round_trip() {
+    let args: Vec<OsString> = ["12", "4096", r"C:\Users\a b\Sugento"]
+        .map(OsString::from)
+        .to_vec();
+    assert_eq!(
+        watch_args(&args),
+        Some((12, 4096, PathBuf::from(r"C:\Users\a b\Sugento")))
+    );
+    assert_eq!(watch_args(&args[..2]), None);
+    let bad: Vec<OsString> = ["x", "1", "f"].map(OsString::from).to_vec();
+    assert_eq!(watch_args(&bad), None);
+    assert!(dump_name(7).ends_with(".7.dmp"));
 }
