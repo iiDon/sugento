@@ -2742,17 +2742,16 @@ fn queue_box<'a>(project: &'a Project) -> El<'a> {
 
 /// What an agent on the map is doing, in a word or two. A team lead that
 /// waits while its workers work says how many work: "3 working".
-pub(crate) fn map_state(project: &Project, agent: &Agent) -> String {
+pub(crate) fn map_state(project: &Project, agent: &Agent) -> (String, Mood) {
     let attention = status::of_agent(project, agent).attention();
-    let needs_you = attention == Some(Attention::NeedsYou);
-    let word = if needs_you {
-        "needs you"
+    let (word, mood) = if attention == Some(Attention::NeedsYou) {
+        ("needs you", Mood::NeedsUser)
     } else if agent.busy {
-        "working"
+        ("working", Mood::Busy)
     } else if attention == Some(Attention::Problem) {
-        "problem"
+        ("problem", Mood::NeedsUser)
     } else if attention == Some(Attention::Waiting) {
-        "waiting"
+        ("waiting", Mood::NeedsUser)
     } else if let Role::Lead { repo } = agent.role {
         let working = project
             .agents
@@ -2760,13 +2759,13 @@ pub(crate) fn map_state(project: &Project, agent: &Agent) -> String {
             .filter(|a| a.busy && matches!(a.role, Role::Worker { repo: r, .. } if r == repo))
             .count();
         if working > 0 {
-            return words::workers_working(working);
+            return (words::workers_working(working), Mood::Busy);
         }
-        words::READY
+        (words::READY, Mood::Idle)
     } else {
-        words::READY
+        (words::READY, Mood::Idle)
     };
-    word.to_owned()
+    (word.to_owned(), mood)
 }
 
 fn map_canvas<'a>(

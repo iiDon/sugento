@@ -6263,7 +6263,7 @@ fn the_demo_screens_use_plain_words() {
         let map = project
             .agents
             .iter()
-            .map(|a| crate::ui::map_state(project, a));
+            .map(|a| crate::ui::map_state(project, a).0);
         for words in texts.iter().cloned().chain(map) {
             for internal in crate::words::INTERNAL {
                 assert!(
@@ -6280,9 +6280,14 @@ fn the_demo_screens_use_plain_words() {
     let shows = |app: &App, words: &str| texts_on_screen(app).iter().any(|t| t.contains(words));
     assert!(shows(&busy, crate::words::BUSY_KEYS));
     assert!(shows(&closed, "work folder was deleted"));
+    assert!(shows(&closed, "Team lead · web"));
 
     // The chips under a reply, saved the old way and the new way.
-    let chips = vec!["told lead:api".to_owned(), "sent to Worker 5".to_owned()];
+    let chips = vec![
+        "told lead:api".to_owned(),
+        "sent to Worker 5".to_owned(),
+        "started worker: Login".to_owned(),
+    ];
     let mut screen = Simulator::with_size(
         iced::Settings::default(),
         iced::Size::new(800.0, 200.0),
@@ -6290,6 +6295,7 @@ fn the_demo_screens_use_plain_words() {
     );
     assert!(screen.find("Sent to the api team lead").is_ok());
     assert!(screen.find("Sent to Worker 5").is_ok());
+    assert!(screen.find("Started a worker for Login").is_ok());
 
     // On the map, the web team lead waits while its workers work: it says
     // how many work, in place of a bare "idle".
@@ -6301,8 +6307,7 @@ fn the_demo_screens_use_plain_words() {
         .filter(|a| a.busy && matches!(a.role, model::Role::Worker { repo: 0, .. }))
         .count();
     assert!(!web.busy && working > 0);
-    assert_eq!(
-        crate::ui::map_state(project, web),
-        format!("{working} working")
-    );
+    let (label, mood) = crate::ui::map_state(project, web);
+    assert_eq!(label, format!("{working} working"));
+    assert!(mood == crate::map::Mood::Busy);
 }

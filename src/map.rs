@@ -31,7 +31,7 @@ pub struct Node {
     pub x: f32,
     pub title: String,
     /// What the agent is doing, in a word: shown as a coloured chip.
-    pub state: String,
+    pub state: (String, Mood),
     /// A second, grey chip: the model, or how many tasks.
     pub info: String,
     /// The tool the agent runs on: a badge on its circle.
@@ -554,7 +554,8 @@ fn draw_node(
         font: bold(),
         ..canvas::Text::default()
     });
-    let status_color: Color = match node.mood {
+    let (state, mood) = &node.state;
+    let status_color: Color = match mood {
         Mood::NeedsUser => ORANGE,
         Mood::Busy => BLUE,
         Mood::Idle => GREEN,
@@ -573,7 +574,7 @@ fn draw_node(
     );
     frame.fill(&Path::circle(dot, 3.2), status_color.scale_alpha(fade));
     frame.fill_text(canvas::Text {
-        content: node.state.clone(),
+        content: state.clone(),
         position: Point::new(left + 14.0, row),
         color: mix(status_color, TEXT, 0.25).scale_alpha(fade),
         size: 12.0.into(),
@@ -581,9 +582,8 @@ fn draw_node(
         ..canvas::Text::default()
     });
     if !node.info.is_empty() {
-        let after = left
-            + 14.0
-            + crate::ui::words_width(&node.state, 12.0, iced::Font::DEFAULT, f32::INFINITY);
+        let after =
+            left + 14.0 + crate::ui::words_width(state, 12.0, iced::Font::DEFAULT, f32::INFINITY);
         frame.fill_text(canvas::Text {
             content: format!(" · {}", node.info),
             position: Point::new(after, row),
