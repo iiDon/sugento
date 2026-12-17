@@ -207,7 +207,8 @@ async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
     // Codex has no strict mode: each server of the user's or the repo's config
     // is switched off, on every turn, with or without Sugento's server (#241).
     if request.provider == Provider::Codex {
-        command.args(codex_only_ours(&codex_servers(&request.cwd).await?)?);
+        let ours = request.mcp.is_some();
+        command.args(codex_only_ours(&codex_servers(&request.cwd).await?, ours)?);
     }
     let mut child = tree.spawn(&mut command).map_err(|error| {
         format!(
@@ -334,16 +335,23 @@ pub(crate) fn codex_live_config_with(
         );
     }
     // Not on the `app-server` command line: there `-c` does not reach the
-    // chat (#449). The same flags as a turn's, as keys of the chat's config.
-    for setting in codex_only_ours(servers)?.iter().filter(|f| *f != "-c") {
-        let key = setting.strip_suffix("=false").unwrap_or(setting);
-        config.insert(key.to_owned(), false.into());
+    // chat (#449). The same switch-offs as a turn's, as keys of the chat's
+    // config: plugins, and each listed server in one `mcp_servers` table, which
+    // has room for any name and merges with the user's and the repo's config.
+    refuse_our_name(servers, request.mcp.is_some())?;
+    config.insert("features.plugins".to_owned(), false.into());
+    let mut table = serde_json::Map::new();
+    for name in servers {
+        table.insert(name.clone(), serde_json::json!({"enabled": false}));
     }
     if let Some(attach) = &request.mcp {
-        let (key, server) = attach
+        let (_, server) = attach
             .codex_server()
             .ok_or_else(|| "Could not read Sugento's Codex settings.".to_owned())?;
-        config.insert(key, server);
+        table.insert(mcp::NAME.to_owned(), server);
+    }
+    if !table.is_empty() {
+        config.insert("mcp_servers".to_owned(), Value::Object(table));
     }
     Ok(Value::Object(config))
 }
@@ -639,10 +647,54 @@ const NO_PLUGINS: [&str; 2] = ["-c", "features.plugins=false"];
 /// trusted project, the repo's `.codex/config.toml` (both proven to start
 /// without these, #241). A repo's servers have no approval path for Codex,
 /// so they never start.
-fn codex_only_ours(servers: &[String]) -> Result<Vec<String>, String> {
+///
+/// `ours` is true when Sugento's server is attached. Servers are named in one
+/// inline table (`mcp_servers={"a.b"={enabled=false}}`), not as dotted keys:
+/// a name with a dot, a space, a quote or a non-ASCII letter cannot be a dotted
+/// key, and the inline table merges with the config like the keys do (probed
+/// with codex-cli 0.178).
+fn codex_only_ours(servers: &[String], ours: bool) -> Result<Vec<String>, String> {
+    refuse_our_name(servers, ours)?;
     let mut flags: Vec<String> = NO_PLUGINS.map(str::to_owned).into();
-    flags.extend(switched_off(servers)?);
+    if !servers.is_empty() {
+        let entries: Vec<String> = servers
+            .iter()
+            .map(|name| format!("{}={{enabled=false}}", toml_key(name)))
+            .collect();
+        flags.push("-c".to_owned());
+        flags.push(format!("mcp_servers={{{}}}", entries.join(",")));
+    }
     Ok(flags)
+}
+
+/// A config of the user or the repo that holds a server of Sugento's own name
+/// cannot be told apart from ours: it would be merged with the profile's, and
+/// switching it off would switch ours off. Without ours it is switched off
+/// like any other, so this is only for a turn that has ours. #241.
+fn refuse_our_name(servers: &[String], ours: bool) -> Result<(), String> {
+    if ours && servers.iter().any(|name| name == mcp::NAME) {
+        return Err(format!(
+            "Codex's config already has an MCP server named `{}`. Rename it: \
+             Sugento's own server needs that name.",
+            mcp::NAME
+        ));
+    }
+    Ok(())
+}
+
+/// A TOML key in quotes, whatever the name holds.
+fn toml_key(name: &str) -> String {
+    let mut key = String::from("\"");
+    for c in name.chars() {
+        match c {
+            '"' => key.push_str("\\\""),
+            '\\' => key.push_str("\\\\"),
+            c if c.is_control() => key.push_str(&format!("\\u{:04X}", c as u32)),
+            c => key.push(c),
+        }
+    }
+    key.push('"');
+    key
 }
 
 /// The names of the MCP servers Codex would load in this folder.
@@ -671,23 +723,6 @@ fn enabled(list: &[Value]) -> Vec<String> {
     let on = list.iter().filter(|server| server["enabled"] != false);
     let names = on.filter_map(|server| server["name"].as_str());
     names.map(str::to_owned).collect()
-}
-
-/// The flags that switch these servers off, all but ours.
-fn switched_off(servers: &[String]) -> Result<Vec<String>, String> {
-    let mut flags = Vec::new();
-    for name in servers.iter().filter(|name| *name != mcp::NAME) {
-        // Anything else cannot be written in a `-c` key.
-        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-        if !name.chars().all(plain) {
-            return Err(format!(
-                "Codex's MCP server `{name}` cannot be switched off."
-            ));
-        }
-        flags.push("-c".to_owned());
-        flags.push(format!("mcp_servers.{name}.enabled=false"));
-    }
-    Ok(flags)
 }
 
 /// Gemini support follows its documentation but has not been tried against
@@ -1073,17 +1108,18 @@ mod tests {
 
     #[test]
     fn codex_gets_our_server_and_the_users_are_switched_off() {
-        let servers = ["jean", "sugento", "redis-local"].map(str::to_owned);
+        let servers = ["jean", "redis-local"].map(str::to_owned);
         assert_eq!(
-            switched_off(&servers).unwrap(),
+            codex_only_ours(&servers, true).unwrap(),
             [
                 "-c",
-                "mcp_servers.jean.enabled=false",
+                "features.plugins=false",
                 "-c",
-                "mcp_servers.redis-local.enabled=false"
+                r#"mcp_servers={"jean"={enabled=false},"redis-local"={enabled=false}}"#
             ]
         );
-        assert!(switched_off(&["a.b".to_owned()]).is_err());
+        // Nothing listed: no table at all.
+        assert_eq!(codex_only_ours(&[], true).unwrap().len(), 2);
         let list = [
             serde_json::json!({"name": "a", "enabled": true}),
             serde_json::json!({"name": "codex_app", "enabled": false}),
@@ -1091,12 +1127,57 @@ mod tests {
         assert_eq!(enabled(&list), ["a"]);
     }
 
+    /// #241: any name can be switched off, so a repo cannot keep a server
+    /// running by a name that is no plain key: dots, spaces, quotes, a
+    /// backslash, a line break, non-ASCII letters. (Probed: Codex starts a
+    /// server named `a.b`; the table form switches it off.)
+    #[test]
+    fn codex_switches_off_servers_of_any_name() {
+        let names = ["a.b", "x y\"z", "back\\slash", "line\nbreak", "ünï"];
+        let servers = names.map(str::to_owned);
+        let flags = codex_only_ours(&servers, false).unwrap();
+        assert_eq!(
+            flags[3],
+            r#"mcp_servers={"a.b"={enabled=false},"x y\"z"={enabled=false},"back\\slash"={enabled=false},"line\u000Abreak"={enabled=false},"ünï"={enabled=false}}"#
+        );
+        let folder = folder_241("names");
+        let (requests, _passes) = codex_requests(&folder);
+        let config = codex_live_config_with(&requests[3].1, &servers).unwrap();
+        for name in names {
+            assert_eq!(config["mcp_servers"][name]["enabled"], false, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// #241: a server of Sugento's own name in the user's or the repo's config
+    /// is switched off when ours is not attached (it would start otherwise:
+    /// probed), and stops a turn that has ours (it would be merged with it).
+    #[test]
+    fn a_foreign_server_named_like_ours_is_not_left_on() {
+        let servers = ["user_marker", "sugento"].map(str::to_owned);
+        let off = codex_only_ours(&servers, false).unwrap();
+        assert!(off[3].contains(r#""sugento"={enabled=false}"#), "{off:?}");
+        assert!(codex_only_ours(&servers, true).is_err());
+        let folder = folder_241("named");
+        let (requests, _passes) = codex_requests(&folder);
+        for (role, request) in requests {
+            let config = codex_live_config_with(&request, &servers);
+            assert_eq!(config.is_err(), role.is_some(), "{role:?}");
+            if let Ok(config) = config {
+                assert_eq!(config["mcp_servers"]["sugento"]["enabled"], false);
+            }
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     /// What `codex mcp list` said in the #241 probe: a server of the user's
-    /// config, one of a trusted repo's `.codex/config.toml`, and Sugento's.
+    /// config and one of a trusted repo's `.codex/config.toml`.
     fn listed() -> Vec<String> {
-        ["user_marker", "repo_marker", "sugento"]
-            .map(str::to_owned)
-            .into()
+        ["user_marker", "repo_marker"].map(str::to_owned).into()
+    }
+
+    fn folder_241(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("sugento-241-{tag}-{}", std::process::id()))
     }
 
     type Requests = Vec<(Option<crate::model::Role>, TurnRequest)>;
@@ -1160,7 +1241,7 @@ mod tests {
         for (role, request) in requests {
             // As `start` builds it: the command, then the switch-offs.
             let (program, mut command) = command_for(&request);
-            command.args(codex_only_ours(&listed()).unwrap());
+            command.args(codex_only_ours(&listed(), role.is_some()).unwrap());
             assert_eq!(program, "codex");
             let args: Vec<String> = command
                 .as_std()
@@ -1172,11 +1253,12 @@ mod tests {
                     .any(|pair| pair[0] == "-c" && pair[1] == flag)
             };
             assert!(set("features.plugins=false"), "{role:?}: {args:?}");
-            assert!(set("mcp_servers.user_marker.enabled=false"), "{role:?}");
-            assert!(set("mcp_servers.repo_marker.enabled=false"), "{role:?}");
+            let table =
+                r#"mcp_servers={"user_marker"={enabled=false},"repo_marker"={enabled=false}}"#;
+            assert!(set(table), "{role:?}: {args:?}");
             assert!(
-                !args.iter().any(|a| a.contains("sugento.enabled")),
-                "{role:?}"
+                !args.iter().any(|a| a.contains(r#""sugento""#)),
+                "{role:?}: {args:?}"
             );
             assert_eq!(args[0] == "-p", role.is_some(), "{role:?}: {args:?}");
         }
@@ -1192,19 +1274,18 @@ mod tests {
         for (role, request) in requests.clone() {
             let config = codex_live_config_with(&request, &listed()).unwrap();
             assert_eq!(config["features.plugins"], false, "{role:?}");
-            assert_eq!(config["mcp_servers.user_marker.enabled"], false, "{role:?}");
-            assert_eq!(config["mcp_servers.repo_marker.enabled"], false, "{role:?}");
-            assert!(config.get("mcp_servers.sugento.enabled").is_none());
-            let ours = config.get("mcp_servers.sugento");
+            let servers = &config["mcp_servers"];
+            assert_eq!(servers["user_marker"]["enabled"], false, "{role:?}");
+            assert_eq!(servers["repo_marker"]["enabled"], false, "{role:?}");
+            // Ours is the whole entry (with its address), never a switch-off.
+            let ours = servers.get("sugento");
             assert_eq!(ours.is_some(), role.is_some(), "{role:?}: {config}");
+            assert!(ours.is_none_or(|ours| ours.get("enabled").is_none()));
             // The command line holds nothing that `-c` would lose (#449).
             let command = codex_live_command(&request);
             let args: Vec<_> = command.as_std().get_args().collect();
             assert_eq!(args, ["app-server"]);
         }
-        // A server name a `-c` key cannot hold stops the chat from opening.
-        let (_, request) = requests.last().unwrap();
-        assert!(codex_live_config_with(request, &["a.b".to_owned()]).is_err());
         let _ = std::fs::remove_dir_all(folder);
     }
 

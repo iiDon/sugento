@@ -2003,7 +2003,7 @@ fn the_codex_live_chat_gets_the_exec_settings_on_standard_input() {
     // with no Sugento server (#241).
     assert_eq!(open["params"]["config"]["features.plugins"], false);
     assert_eq!(
-        open["params"]["config"]["mcp_servers.user_marker.enabled"],
+        open["params"]["config"]["mcp_servers"]["user_marker"]["enabled"],
         false
     );
     let (tx, _rx) = oneshot::channel();
