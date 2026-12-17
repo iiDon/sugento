@@ -48,7 +48,7 @@ impl Item {
 
     /// Held back at `now`: not tried again yet.
     fn held_at(&self, now: u64) -> bool {
-        !self.held.is_empty() && now < self.held_at.saturating_add(RECHECK)
+        !self.held.is_empty() && self.held_at <= now && now < self.held_at.saturating_add(RECHECK)
     }
 
     /// It failed too often, so nothing but the user may try it again.
@@ -537,6 +537,7 @@ pub fn started(project: &mut Project, repo: usize, issue: u64, card: u64) {
         if item.repo == repo && item.issue == issue {
             item.card = Some(card);
             item.held.clear();
+            item.held_at = 0;
         }
     }
 }
@@ -546,6 +547,11 @@ pub fn started(project: &mut Project, repo: usize, issue: u64, card: u64) {
 pub fn hold(project: &mut Project, repo: usize, issue: u64, why: &str, now: u64) {
     for item in &mut project.queue {
         if item.repo == repo && item.issue == issue && item.waiting() {
+            // Changing commit counts update the panel without notifying the
+            // lead again during the same wait.
+            if !item.held.is_empty() && item.told == item.held {
+                item.told = why.trim().to_owned();
+            }
             item.held = why.trim().to_owned();
             item.held_at = now;
         }
@@ -971,6 +977,12 @@ mod tests {
         let mail = heard(&mut project);
         assert_eq!(mail.len(), 1);
         assert!(mail[0].contains(&format!("#1 was not started: {why}.")));
+        hold(&mut project, 0, 1, "now three commits behind", 1_120);
+        assert_eq!(heard(&mut project).len(), 1);
+        assert_eq!(
+            reason(&project, 0).as_deref(),
+            Some("now three commits behind")
+        );
         // An up-to-date base starts it, and the reason is gone.
         started(&mut project, 0, 1, 42);
         assert!(project.queue[0].held.is_empty());

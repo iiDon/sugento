@@ -16,7 +16,7 @@
 //!   repo's value is never used. `GIT_SSH_COMMAND` and `GIT_SSH` from the
 //!   app's own environment are kept.
 //! - uploadpack / receivepack on a local remote, `git://` and `ext::`:
-//!   `protocol.allow=never` on every call; network calls (`ls-remote`) allow
+//!   `protocol.allow=never` on every call; network calls (`ls-remote`, fetch, push) allow
 //!   only https and ssh. A local-path remote is therefore not reached (the
 //!   answer is "unknown" and the work is kept). Local calls need no transport,
 //!   and `GIT_NO_LAZY_FETCH=1` stops a partial-clone remote (a repo's own
@@ -997,8 +997,7 @@ pub fn command(folder: &Path) -> Command {
     make(folder)
 }
 
-/// `git ls-remote <url of the remote>` for the one call of the app that
-/// reaches a remote. The repo's own config is not in play at all: the call
+/// `git ls-remote <url of the remote>`. The repo's own config is not in play at all: the call
 /// runs in an empty folder of the app's (no repo), with the URL read from the
 /// repo's `remote.<name>.url` alone. So no `http.*`, `url.*.insteadOf`,
 /// `credential.*`, `core.sshCommand`, proxy or include of the repo can steer
@@ -1011,6 +1010,21 @@ pub fn ls_remote(folder: &Path, remote: &str) -> Command {
 }
 
 fn ls_remote_with(user: &User, hooks: &Path, folder: &Path, remote: &str) -> Command {
+    let url = match remote_url(user, hooks, folder, remote) {
+        Ok(url) => url,
+        Err(why) => return refused(folder, why),
+    };
+    let mut command = neutral_with(user, hooks);
+    command.args(["ls-remote", "--", &url]);
+    command
+}
+
+fn remote_url(
+    user: &User,
+    hooks: &Path,
+    folder: &Path,
+    remote: &str,
+) -> Result<String, &'static str> {
     let env_ok = env_config_works();
     let name_ok = !remote.is_empty()
         && remote
@@ -1018,7 +1032,7 @@ fn ls_remote_with(user: &User, hooks: &Path, folder: &Path, remote: &str) -> Com
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     let local = match read_local(folder, user, hooks, env_ok) {
         Ok(local) if name_ok => local,
-        _ => return refused(folder, "config-could-not-be-checked"),
+        _ => return Err("config-could-not-be-checked"),
     };
     // Only this one key of the repo is used.
     let mut read = build(folder, &Setup::new(user, hooks, false, &local), env_ok);
@@ -1034,12 +1048,73 @@ fn ls_remote_with(user: &User, hooks: &Path, folder: &Path, remote: &str) -> Com
         Ok(out) if out.status.success() => single_line(&String::from_utf8_lossy(&out.stdout)),
         _ => None,
     };
-    let Some(url) = url else {
-        return refused(folder, "no-single-remote-url");
-    };
-    let mut command = neutral_with(user, hooks);
-    command.args(["ls-remote", "--", &url]);
-    command
+    url.ok_or("no-single-remote-url")
+}
+
+/// Fetch the remote's actual HEAD, even after a default branch rename. As
+/// with the first push, the network command runs in a private bare repo.
+/// Share only the object store, never the project's config, refs or FETCH_HEAD.
+pub fn fetch_head(folder: &Path) -> Option<String> {
+    not_on_ui_thread();
+    let hooks = hooks_dir();
+    let url = remote_url(user(), &hooks, folder, "origin").ok()?;
+    fetch_into_objects(folder, &url, neutral_with(user(), &hooks))
+}
+
+fn fetch_into_objects(folder: &Path, url: &str, mut fetch: Command) -> Option<String> {
+    let sha = local_line(folder, &["rev-parse", "--verify", "HEAD^{commit}"]).ok()?;
+    if !hex_id(&sha) {
+        return None;
+    }
+    let common = local_line(folder, &["rev-parse", "--git-common-dir"]).ok()?;
+    let objects = folder.join(common).join("objects").canonicalize().ok()?;
+    let shadow = fresh_private();
+    let bare = no_verbatim(&shadow.join("g"));
+    let result = (|| {
+        let format = if sha.len() == 64 { "sha256" } else { "sha1" };
+        let init = neutral_with(user(), &hooks_dir())
+            .args([
+                "init",
+                "-q",
+                "--bare",
+                "--template=",
+                &format!("--object-format={format}"),
+            ])
+            .arg(&bare)
+            .output()
+            .ok()?;
+        if !init.status.success() {
+            return None;
+        }
+        // Advertise the checked-out commit so fetch only transfers missing history.
+        std::fs::write(bare.join("HEAD"), format!("{sha}\n")).ok()?;
+        fetch
+            .env("GIT_DIR", &bare)
+            .env("GIT_OBJECT_DIRECTORY", no_verbatim(&objects))
+            .args([
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-auto-maintenance",
+                "--",
+                url,
+                "HEAD",
+            ]);
+        crate::keep::run_fetch(fetch).ok()?;
+        let fetched = std::fs::read_to_string(bare.join("FETCH_HEAD")).ok()?;
+        let id = fetched.split_whitespace().next()?;
+        hex_id(id).then(|| id.to_owned())
+    })();
+    let _ = std::fs::remove_dir_all(shadow);
+    result
+}
+
+/// The same isolated fetch with a local fixture transport.
+#[cfg(test)]
+pub fn fetch_fixture(folder: &Path) -> Option<String> {
+    let url = remote_url(user(), &hooks_dir(), folder, "origin").ok()?;
+    fetch_into_objects(folder, &url, plain_for_tests(folder))
 }
 
 /// The one non-empty line of `text`; `None` for none or for more than one.

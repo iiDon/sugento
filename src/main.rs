@@ -78,7 +78,7 @@ mod usage;
 mod volume_tests;
 mod words;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1092,8 +1092,8 @@ pub enum Message {
     Run(usize, AgentId, u64, RunEvent),
     /// A worker's worktree was created (or not).
     Worktree(usize, u64, Result<(), String>),
-    /// The base of the queued task (repo, issue) was checked before its start.
-    BaseChecked(usize, usize, u64, base::Base),
+    /// The ready tasks in one repo were checked against the same commit.
+    BaseChecked(usize, usize, Vec<base::Base>),
     PollGithub,
     Prs(usize, usize, Result<Vec<PrInfo>, String>),
     Merge(u64),
@@ -1296,8 +1296,8 @@ pub struct App {
     pub cancel_ask: Option<u64>,
     /// Worker folders being checked for removal: no reopen meanwhile.
     pub tidying: InUse,
-    /// Queued tasks (project, repo, issue) whose base is being checked.
-    base_checks: HashSet<(usize, usize, u64)>,
+    /// At most one batch in flight per project and repo.
+    base_checks: HashMap<(usize, usize), (PathBuf, Vec<base::Request>)>,
     /// Check a queued task's base before it starts. Off in most tests, which
     /// have no real repos.
     check_bases: bool,
@@ -1498,7 +1498,7 @@ impl App {
             model_search: String::new(),
             cancel_ask: None,
             tidying: Default::default(),
-            base_checks: HashSet::new(),
+            base_checks: HashMap::new(),
             check_bases: true,
             freeing: false,
             page: Page::Board,
@@ -4540,9 +4540,7 @@ impl App {
             }
             Message::Run(pi, id, turn, event) => self.on_run(pi, id, turn, event),
             Message::Worktree(pi, card_id, result) => self.on_worktree(pi, card_id, result),
-            Message::BaseChecked(pi, repo, issue, base) => {
-                self.on_base_checked(pi, repo, issue, base)
-            }
+            Message::BaseChecked(pi, repo, base) => self.on_base_checked(pi, repo, base),
             Message::PollGithub => self.poll_all(),
             Message::Prs(pi, repo, Ok(prs)) => {
                 self.poll_done(pi, repo);
@@ -6195,6 +6193,7 @@ impl App {
         };
         queue::report_blocked(project);
         let mut tasks = Vec::new();
+        let mut batches: BTreeMap<usize, Vec<base::Request>> = BTreeMap::new();
         for item in queue::ready(project) {
             let project = &self.state.projects[pi];
             let Some(lead) = project.lead_of(item.repo).map(|a| a.id) else {
@@ -6214,69 +6213,84 @@ impl App {
                 ));
                 continue;
             }
-            // Its base is checked first; the answer starts it, or holds it.
-            let (repo, issue) = (item.repo, item.issue);
-            let Some(path) = project.repos.get(repo).map(|r| r.path.clone()) else {
-                continue;
-            };
-            if !self.base_checks.insert((pi, repo, issue)) {
-                continue;
+            if !self.base_checks.contains_key(&(pi, item.repo)) {
+                batches
+                    .entry(item.repo)
+                    .or_default()
+                    .push(base_request(project, &item));
             }
-            let title = card_design::clean(&item.title);
-            let branch = worker_branch(project, repo, item.branch.as_deref(), &title, 0);
+        }
+        for (repo, requests) in batches {
+            let path = self.state.projects[pi].repos[repo].path.clone();
+            self.base_checks
+                .insert((pi, repo), (path.clone(), requests.clone()));
+            let count = requests.len();
             let check = async move {
-                tokio::task::spawn_blocking(move || base::check(&path, &branch)).await
+                tokio::task::spawn_blocking(move || {
+                    base::check(&path, &requests, safe_git::fetch_head)
+                })
+                .await
+                .unwrap_or_else(|_| vec![base::Base::Ready(None); count])
             };
-            tasks.push(Task::perform(check, move |base| {
-                // A check that broke down knows nothing: start as before.
-                let base = base.unwrap_or(base::Base::Ready(None));
-                Message::BaseChecked(pi, repo, issue, base)
+            tasks.push(Task::perform(check, move |results| {
+                Message::BaseChecked(pi, repo, results)
             }));
         }
         Task::batch(tasks)
     }
 
-    /// The base of a queued task was checked. It starts now if it still may;
-    /// a base behind main holds it, which uses up no attempt.
     fn on_base_checked(
         &mut self,
         pi: usize,
         repo: usize,
-        issue: u64,
-        base: base::Base,
+        results: Vec<base::Base>,
     ) -> Task<Message> {
-        self.base_checks.remove(&(pi, repo, issue));
-        let Some(project) = self.state.projects.get_mut(pi) else {
+        let Some((path, requests)) = self.base_checks.remove(&(pi, repo)) else {
             return Task::none();
         };
-        // Meanwhile the user may have cancelled it, or its slot is gone.
-        let item = queue::ready(project)
-            .into_iter()
-            .find(|item| item.repo == repo && item.issue == issue);
-        let lead = project.lead_of(repo).map(|a| a.id);
-        let (Some(item), Some(lead)) = (item, lead) else {
-            return self.after_change(pi);
-        };
-        match base {
-            base::Base::Behind(why) => {
-                queue::hold(project, repo, issue, &why, model::now());
-                self.after_change(pi)
+        if self.demo
+            || self
+                .state
+                .projects
+                .get(pi)
+                .and_then(|p| p.repos.get(repo))
+                .is_none_or(|r| r.path != path)
+        {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for (request, result) in requests.into_iter().zip(results) {
+            let project = &mut self.state.projects[pi];
+            // Re-evaluate slots, cancellations and branch collisions after each
+            // start. A changed branch needs a new check, never this result.
+            let item = queue::ready(project)
+                .into_iter()
+                .find(|item| item.repo == repo && item.issue == request.issue);
+            let (Some(item), Some(lead)) = (item, project.lead_of(repo).map(|a| a.id)) else {
+                continue;
+            };
+            if base_request(project, &item) != request {
+                continue;
             }
-            base::Base::Ready(start) => {
-                let task = self.start_worker(
+            match result {
+                base::Base::Behind(why) => {
+                    queue::hold(project, repo, item.issue, &why, model::now())
+                }
+                base::Base::Ready(start) => tasks.push(self.start_worker(
                     pi,
                     lead,
-                    item.repo,
+                    repo,
                     item.title,
                     item.task,
                     item.branch,
                     item.model,
                     Some(item.issue),
                     start,
-                );
-                Task::batch([task, self.after_change(pi)])
+                )),
             }
         }
+        tasks.push(self.after_change(pi));
+        Task::batch(tasks)
     }
 
     /// Spawns a worker, notes it in the queue and animates its new card.
@@ -9556,15 +9570,7 @@ fn spawn_worker(
     let card_id = project.next();
     let worker_id = project.next();
     let branch = worker_branch(project, repo, branch.as_deref(), &title, card_id);
-    // Worktrees live next to the repo, in one shared folder.
-    let repo_slug = rename::slug(&repo_info.name);
-    let folder = format!("{repo_slug}-{}", branch.replace('/', "-"));
-    let worktree = repo_info
-        .path
-        .parent()
-        .unwrap_or(&repo_info.path)
-        .join(".sugento-worktrees")
-        .join(folder);
+    let worktree = worker_folder(&repo_info, &branch);
     let spec = model
         .as_deref()
         .and_then(ModelSpec::parse)
@@ -9639,6 +9645,35 @@ fn spawn_worker(
         github::add_worktree(repo_info.path, worktree, branch, seed, start),
         move |result| Message::Worktree(pi, card_id, result),
     )
+}
+
+fn base_request(project: &Project, item: &queue::Item) -> base::Request {
+    let title = card_design::clean(&item.title);
+    let branch = worker_branch(
+        project,
+        item.repo,
+        item.branch.as_deref(),
+        &title,
+        project.next_id + 1,
+    );
+    let folder = worker_folder(&project.repos[item.repo], &branch);
+    base::Request {
+        issue: item.issue,
+        branch,
+        folder,
+    }
+}
+
+fn worker_folder(repo_info: &model::Repo, branch: &str) -> PathBuf {
+    // Worktrees live next to the repo, in one shared folder.
+    let repo_slug = rename::slug(&repo_info.name);
+    let folder = format!("{repo_slug}-{}", branch.replace('/', "-"));
+    repo_info
+        .path
+        .parent()
+        .unwrap_or(&repo_info.path)
+        .join(".sugento-worktrees")
+        .join(folder)
 }
 
 /// The branch of a new worker: the asked name or its title, with the card id
@@ -10881,7 +10916,7 @@ pub(crate) mod tests {
         assert!(app.state.projects[0].cards.is_empty());
         assert_eq!(app.base_checks.len(), 1);
         let why = "its base `main` is 2 commits behind origin/main and has 1 commit of its own";
-        let _ = app.on_base_checked(0, 0, 7, base::Base::Behind(why.to_owned()));
+        let _ = app.on_base_checked(0, 0, vec![base::Base::Behind(why.to_owned())]);
         let project = &app.state.projects[0];
         assert!(project.cards.is_empty());
         let item = &project.queue[0];
@@ -10901,7 +10936,7 @@ pub(crate) mod tests {
         app.state.projects[0].queue[0].held_at = 0;
         let _ = app.start_queued(0);
         assert_eq!(app.base_checks.len(), 1);
-        let _ = app.on_base_checked(0, 0, 7, base::Base::Ready(Some("abc".to_owned())));
+        let _ = app.on_base_checked(0, 0, vec![base::Base::Ready(Some("abc".to_owned()))]);
         let project = &app.state.projects[0];
         assert_eq!(project.cards.len(), 1);
         let item = &project.queue[0];
@@ -10911,13 +10946,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ready_tasks_share_one_check_and_a_replaced_branch_is_checked_again() {
+        let mut app = queue_app(0);
+        app.check_bases = true;
+        let project = &mut app.state.projects[0];
+        project.max_running = 4;
+        project.repos[0].max_workers = 4;
+        project.queue[0].task = "first".into();
+        project.queue.push(queue::Item {
+            issue: 8,
+            title: "second".into(),
+            task: "second".into(),
+            ..Default::default()
+        });
+        let _ = app.start_queued(0);
+        assert_eq!(app.base_checks[&(0, 0)].1.len(), 2);
+        app.state.projects[0].queue[0].branch = Some("replacement".into());
+        let _ = app.on_base_checked(0, 0, vec![base::Base::Ready(None); 2]);
+        let project = &app.state.projects[0];
+        assert_eq!(project.cards.len(), 1);
+        assert_eq!(project.cards[0].issue, Some(8));
+        assert_eq!(app.base_checks[&(0, 0)].1[0].branch, "replacement");
+    }
+
+    #[test]
     fn a_task_cancelled_while_its_base_is_checked_never_starts() {
         let mut app = queue_app(0);
         app.check_bases = true;
         app.state.projects[0].queue[0].task = "do it".to_owned();
         let _ = app.start_queued(0);
         app.state.projects[0].queue[0].cancelled = true;
-        let _ = app.on_base_checked(0, 0, 7, base::Base::Ready(None));
+        let _ = app.on_base_checked(0, 0, vec![base::Base::Ready(None)]);
         let project = &app.state.projects[0];
         assert!(project.cards.is_empty());
         assert!(project.queue[0].held.is_empty());

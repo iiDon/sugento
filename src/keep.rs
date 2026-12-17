@@ -112,7 +112,7 @@ fn git_with(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String
     // remotes, so they take plain git, except the one that sets `REAL_SETUP`
     // to prove the refusal.
     let network = matches!(args.first(), Some(&"ls-remote" | &"fetch" | &"push"));
-    // `ls-remote <remote> <refs>` is the one call that reaches a remote: the
+    // For `ls-remote <remote> <refs>`, as for safe_git::fetch_head, the
     // repo's config plays no part in it (only the remote's URL is read).
     let (mut command, args) = match args {
         ["ls-remote", remote, rest @ ..] if real_setup() => {
@@ -134,6 +134,11 @@ fn git_with(folder: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String
         );
     }
     result
+}
+
+/// Bound the isolated fetch by the same timeout as the other git calls.
+pub(crate) fn run_fetch(command: Command) -> Result<String, String> {
+    run(command, GIT_LIMIT)
 }
 
 /// Runs a command and gives up on it after `limit`. Its output goes to files
