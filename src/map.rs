@@ -8,6 +8,8 @@
 //! at once; its text is never drawn smaller than [`MIN_TEXT`]. With too
 //! little room it scrolls sideways instead.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::Instant;
 
 use iced::widget::canvas::{self, Frame, Path, Stroke};
@@ -107,15 +109,34 @@ pub struct Framing {
     pub lead_xs: Vec<f32>,
 }
 
+/// Shaping a paragraph takes the font system's write lock. Reuse its width
+/// across rebuilds and live redraws, including while a pane slides. Only
+/// three font/size pairs are used, and changing labels cannot grow forever.
+fn measure(words: &str, size: f32, font: iced::Font) -> f32 {
+    thread_local! {
+        static WIDTHS: RefCell<HashMap<(u32, iced::Font), HashMap<String, f32>>> =
+            RefCell::new(HashMap::new());
+    }
+    WIDTHS.with_borrow_mut(|all| {
+        let widths = all.entry((size.to_bits(), font)).or_default();
+        if let Some(&width) = widths.get(words) {
+            return width;
+        }
+        if widths.len() >= 256 {
+            widths.clear();
+        }
+        let width = crate::ui::words_width(words, size, font, f32::INFINITY);
+        widths.insert(words.to_owned(), width);
+        width
+    })
+}
+
 /// How far a node with its name and state line reaches to its left and to
 /// its right, before scaling.
 pub fn reach(node: &Node, is_chief: bool) -> (f32, f32) {
     let radius = if is_chief { CHIEF_R } else { LEAD_R };
     let orbit = orbit_of(radius, is_chief);
     let title_size = if is_chief { 17.0 } else { 14.0 };
-    let measure = |words: &str, size: f32, font: iced::Font| {
-        crate::ui::words_width(words, size, font, f32::INFINITY)
-    };
     let title = measure(&node.title, title_size, bold());
     // The status dot, the state, and " · " with the model or tasks.
     let mut line = 14.0 + measure(&node.state.0, SMALL_TEXT, iced::Font::DEFAULT);
@@ -149,15 +170,15 @@ pub fn frame(width: f32, chief: Option<&Node>, leads: &[Node]) -> Framing {
         .min(width.max(1.0) / needed)
         .max(MIN_SCALE);
     let room = (width / scale).max(needed);
-    // Spare room goes round each lead evenly, so they spread out.
-    let spare = (room - 2.0 * MARGIN - row + LEAD_GAP * leads.len().saturating_sub(1) as f32)
-        / leads.len().max(1) as f32;
+    // Keep the full minimum gap between neighbours, even at the
+    // narrowest scale. Only the remaining space goes around each lead.
+    let spare = (room - 2.0 * MARGIN - row) / leads.len().max(1) as f32;
     let mut at = MARGIN;
     let lead_xs = reaches
         .iter()
         .map(|(left, right)| {
             let x = at + spare / 2.0 + left;
-            at += spare + left + right;
+            at += spare + left + right + LEAD_GAP;
             x
         })
         .collect();
@@ -646,7 +667,7 @@ fn draw_node(
             content: initial.to_owned(),
             position: at,
             color: Color::BLACK.scale_alpha(fade),
-            size: (size * 1.15).into(),
+            size: (size * 1.15).max(MIN_TEXT / MIN_SCALE).into(),
             font: bold(),
             align_x: iced::alignment::Horizontal::Center.into(),
             align_y: iced::alignment::Vertical::Center,
@@ -695,9 +716,7 @@ fn draw_node(
         ..canvas::Text::default()
     });
     if !node.info.is_empty() {
-        let after = left
-            + 14.0
-            + crate::ui::words_width(state, SMALL_TEXT, iced::Font::DEFAULT, f32::INFINITY);
+        let after = left + 14.0 + measure(state, SMALL_TEXT, iced::Font::DEFAULT);
         frame.fill_text(canvas::Text {
             content: format!(" · {}", node.info),
             position: Point::new(after, row),
@@ -1503,6 +1522,19 @@ mod framing_tests {
         assert!(last - first > 1500.0 / framing.scale);
         // The orchestrator stands in the middle.
         assert!((framing.chief_x * framing.scale - 1500.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn one_lead_reframes_when_its_name_changes_at_the_same_width() {
+        let (chief, mut leads) = demo_team();
+        leads.truncate(1);
+        let first = frame(400.0, Some(&chief), &leads);
+        assert_inside(&first, &chief, &leads, "one lead");
+        assert!(first.size.width <= 400.01);
+        leads[0].title = "long-repository-name-".repeat(6);
+        let renamed = frame(400.0, Some(&chief), &leads);
+        assert_inside(&renamed, &chief, &leads, "renamed lead");
+        assert!(renamed.size.width > 400.0);
     }
 
     #[test]

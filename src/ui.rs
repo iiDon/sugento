@@ -2817,17 +2817,13 @@ fn map_view(app: &App, project: &Project, shown: &[usize]) -> MapView {
         let Some(agent) = project.lead_of(index) else {
             continue;
         };
-        let moons = project
+        let moons: Vec<_> = project
             .cards
             .iter()
             .filter(|c| c.repo == index && !c.is_over())
             .map(|c| column_color(c.kind))
             .collect();
-        let workers = project
-            .cards
-            .iter()
-            .filter(|c| c.repo == index && !c.is_over())
-            .count();
+        let workers = moons.len();
         leads.push(Node {
             id: agent.id,
             x: 0.0,
