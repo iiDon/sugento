@@ -29,6 +29,7 @@ mod heartbeat;
 mod icons;
 mod keep;
 mod last_run;
+mod layout;
 mod lock;
 mod managed_seed;
 mod map;
@@ -1062,6 +1063,9 @@ pub enum Message {
     Minimized(Option<bool>),
     /// Show or tuck away a side pane.
     TogglePane(Side),
+    /// A pane folded to a rail was clicked: open it in full although the
+    /// window is narrow, until it is tucked away or the window changes.
+    Peek(Side),
     /// The board area was scrolled to here.
     BoardScrolled(iced::widget::scrollable::AbsoluteOffset),
     /// A side pane's border was grabbed.
@@ -1284,6 +1288,14 @@ pub struct App {
     pub edges: std::cell::Cell<(bool, bool)>,
     /// The window size the board last got its resting place for.
     window: Option<iced::Size>,
+    /// The whole-window zoom at which `window` was measured. The window
+    /// reports its size in zoomed pixels and says nothing when only the
+    /// zoom changes.
+    window_scale: f32,
+    /// Board layout at the last resize, zoom, pane change or drag.
+    pane_layout: layout::Panes,
+    /// Side panes (left, right) the user opened from their rail.
+    peek: [bool; 2],
     /// The window is minimised (or has no size): nothing on it moves, and
     /// the tick is slow (#358).
     pub hidden: bool,
@@ -1469,6 +1481,7 @@ impl App {
         }
         let lock_notice = lock::NOTICE.get().cloned();
         let mut app = Self {
+            pane_layout: layout::panes(None, layout::Wants::from(&state), None),
             state,
             form: None,
             selected: None,
@@ -1518,6 +1531,8 @@ impl App {
             fit: std::cell::Cell::new(1.0),
             edges: std::cell::Cell::new((false, false)),
             window: None,
+            window_scale: 1.0,
+            peek: [false, false],
             hidden: false,
             poll_window: None,
             board_max_x: std::cell::Cell::new(f32::MAX),
@@ -1925,7 +1940,9 @@ impl App {
             },
             // A new window size: the board view goes back to its resting
             // place, so the boards stay where they belong.
-            iced::Event::Window(iced::window::Event::Resized(size)) => Some(Message::Resized(size)),
+            iced::Event::Window(
+                iced::window::Event::Resized(size) | iced::window::Event::Opened { size, .. },
+            ) => Some(Message::Resized(size)),
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
                 Some(Message::Ctrl(mods.control()))
             }
@@ -2348,6 +2365,95 @@ impl App {
     /// How far the cards of a column are scrolled down.
     pub fn lane_offset(&self, repo: Option<usize>, column: u64) -> f32 {
         self.lane_at.get(&(repo, column)).copied().unwrap_or(0.0)
+    }
+
+    /// The window width in the pixels the screen is laid out in, once the
+    /// window said its size. The size it said was in the zoom of that
+    /// moment; a zoom since then makes the same window more or fewer pixels.
+    fn window_width(&self) -> Option<f32> {
+        self.window
+            .map(|size| size.width * self.window_scale / self.scale())
+    }
+
+    fn layout_panes(&mut self) {
+        self.pane_layout = layout::panes(
+            self.window_width(),
+            self.pane_wants(),
+            Some(self.pane_layout),
+        );
+    }
+
+    /// The width after both panes finish sliding. Opening chat can also
+    /// shrink or fold the project list.
+    pub fn board_width(&self) -> Option<f32> {
+        Some(layout::board_room(
+            self.window_width()?,
+            self.pane_wants(),
+            self.panes(),
+        ))
+    }
+
+    /// How the side panes show in this window: open, or folded to a rail.
+    /// Off the board (settings, a form, the welcome page) the project list
+    /// is always whole.
+    pub fn panes(&self) -> layout::Panes {
+        let on_board = self.form.is_none() && self.settings.is_none() && self.project().is_some();
+        let mut panes = self.pane_layout;
+        if !on_board {
+            panes.sidebar_most = layout::SIDEBAR_MAX;
+            panes.sidebar = layout::Pane::Open(
+                self.state
+                    .sidebar
+                    .clamp(layout::SIDEBAR_MIN, layout::SIDEBAR_MAX),
+            );
+        }
+        panes
+    }
+
+    /// The pane widths and states the user chose.
+    fn pane_wants(&self) -> layout::Wants {
+        layout::Wants {
+            peek: self.peek,
+            ..layout::Wants::from(&self.state)
+        }
+    }
+
+    fn is_rail(&self, side: Side) -> bool {
+        match side {
+            Side::Left => self.pane_layout.sidebar == layout::Pane::Rail,
+            Side::Right => self.pane_layout.chat == layout::Pane::Rail,
+        }
+    }
+
+    fn reveal_rail(&mut self, side: Side) {
+        if self.is_rail(side) {
+            // Two forced-open panes can consume the entire window.
+            self.peek = [side == Side::Left, side == Side::Right];
+            self.layout_panes();
+        }
+    }
+
+    /// Opening a conversation must reveal the composer, even when the
+    /// chat was already enabled but reduced to a rail.
+    fn show_chat(&mut self) {
+        if !self.state.chat_open {
+            self.state.chat_open = true;
+            self.layout_panes();
+        }
+        self.reveal_rail(Side::Right);
+    }
+
+    /// The width a side pane is drawn at when whole.
+    pub fn pane_width(&self, side: Side) -> f32 {
+        let panes = self.panes();
+        let (pane, least) = match side {
+            Side::Left => (panes.sidebar, layout::SIDEBAR_MIN),
+            Side::Right => (panes.chat, layout::CHAT_MIN),
+        };
+        match pane {
+            layout::Pane::Open(width) => width,
+            layout::Pane::Rail => least,
+        }
     }
 
     /// How far open a side pane is, from 0 (hidden) to 1, eased.
@@ -3220,6 +3326,7 @@ impl App {
                     | Message::FitBoard
                     | Message::Zoom(_)
                     | Message::Grab(_)
+                    | Message::Peek(_)
                     | Message::Copy(_)
                     | Message::SelectProject(_)
                     | Message::OpenQuestion(..)
@@ -3711,9 +3818,14 @@ impl App {
                 }
                 // The same size again (some systems say it on a focus or a
                 // state change) is no reason to move the board.
+                self.window_scale = self.scale();
                 if self.window.replace(size) == Some(size) {
                     return Task::none();
                 }
+                // A rail opened by hand folds again in the new size.
+                self.peek = [false, false];
+                self.grabbed = None;
+                self.layout_panes();
                 self.board_at = self.home();
                 iced::widget::operation::scroll_to(BOARD, self.home())
             }
@@ -3727,6 +3839,9 @@ impl App {
                 self.poll_window = (!focused).then_some(id);
                 if focused {
                     self.set_hidden(false);
+                } else {
+                    self.grabbed = None;
+                    self.cursor = None;
                 }
                 Task::none()
             }
@@ -3784,11 +3899,28 @@ impl App {
                 Task::none()
             }
             Message::TogglePane(side) => {
-                match side {
-                    Side::Left => self.state.sidebar_open = !self.state.sidebar_open,
-                    Side::Right => self.state.chat_open = !self.state.chat_open,
+                let at = side as usize;
+                // A rail clicked open folds back to its rail first.
+                if self.peek[at] {
+                    self.peek[at] = false;
+                    self.layout_panes();
+                    return Task::none();
+                }
+                let open = match side {
+                    Side::Left => &mut self.state.sidebar_open,
+                    Side::Right => &mut self.state.chat_open,
+                };
+                let opening = !*open;
+                *open = opening;
+                self.layout_panes();
+                if opening {
+                    self.reveal_rail(side);
                 }
                 self.save();
+                Task::none()
+            }
+            Message::Peek(side) => {
+                self.reveal_rail(side);
                 Task::none()
             }
             Message::BoardScrolled(at) => {
@@ -3798,6 +3930,8 @@ impl App {
                 Task::none()
             }
             Message::Grab(side) => {
+                // A click without movement must not replace the saved width
+                // with the narrower width currently on screen.
                 self.grabbed = Some(side);
                 Task::none()
             }
@@ -3828,14 +3962,22 @@ impl App {
                             return Task::none();
                         };
                         let (dx, dy) = (position.x - last.x, position.y - last.y);
-                        match self.grabbed {
-                            Some(Side::Left) => {
-                                self.state.sidebar = (self.state.sidebar + dx).clamp(190.0, 440.0);
+                        if let Some(side) = self.grabbed
+                            && dx != 0.0
+                        {
+                            let panes = self.panes();
+                            let width = self.pane_width(side);
+                            match side {
+                                Side::Left => {
+                                    self.state.sidebar =
+                                        (width + dx).clamp(layout::SIDEBAR_MIN, panes.sidebar_most);
+                                }
+                                Side::Right => {
+                                    self.state.chat =
+                                        (width - dx).clamp(layout::CHAT_MIN, panes.chat_most);
+                                }
                             }
-                            Some(Side::Right) => {
-                                self.state.chat = (self.state.chat - dx).clamp(300.0, 720.0);
-                            }
-                            None => {}
+                            self.layout_panes();
                         }
                         if self.panning {
                             // Dragging pulls the board along with the hand. The
@@ -3968,6 +4110,7 @@ impl App {
                 self.cancel_ask = None;
                 self.popup = None;
                 self.selected = Some(id);
+                self.show_chat();
                 Task::none()
             }
             Message::OpenSettings => {
@@ -4329,6 +4472,8 @@ impl App {
             Message::Zoom(step) => {
                 let percent = (self.state.scale * 100.0).round() as i32 + step * 10;
                 self.state.scale = percent.clamp(50, 200) as f32 / 100.0;
+                self.peek = [false, false];
+                self.layout_panes();
                 self.save();
                 Task::none()
             }
@@ -4557,8 +4702,7 @@ impl App {
             Message::FormCreate => self.create_project(),
             Message::SelectAgent(id) | Message::ShowLead(id, ..) => {
                 self.selected = Some(id);
-                // Bring the chat into view if it was tucked away.
-                self.state.chat_open = true;
+                self.show_chat();
                 let Message::ShowLead(_, repo, width) = message else {
                     return Task::none();
                 };
@@ -5477,6 +5621,8 @@ impl App {
     /// After the data on screen was swapped (demo on or off): forget
     /// everything that pointed into the old data.
     fn reset_screen(&mut self) {
+        self.peek = [false, false];
+        self.pane_layout = layout::panes(self.window_width(), self.pane_wants(), None);
         self.form = None;
         self.settings = None;
         self.focus = None;
@@ -5538,7 +5684,11 @@ impl App {
 
     /// The agent Escape stops: the one whose chat is open, while it works.
     fn stoppable(&self) -> Option<AgentId> {
-        if self.demo || self.form.is_some() || !self.state.chat_open {
+        if self.demo
+            || self.form.is_some()
+            || !self.state.chat_open
+            || self.panes().chat == layout::Pane::Rail
+        {
             return None;
         }
         let project = self.state.projects.get(self.state.current?)?;

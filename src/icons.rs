@@ -39,6 +39,8 @@ pub enum Icon {
     Search,
     Map,
     Play,
+    /// Lines of a list: the plan page.
+    List,
 }
 
 macro_rules! icon_svg {
@@ -106,6 +108,9 @@ fn source(icon: Icon) -> &'static str {
             icon_svg!(r#"<path d="M9 5 3.5 7v12L9 17l6 2 5.5-2V5L15 7zM9 5v12M15 7v12"/>"#)
         }
         Icon::Play => icon_svg!(r#"<path d="M7 5v14l12-7z"/>"#),
+        Icon::List => icon_svg!(
+            r#"<path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1"/><circle cx="4.5" cy="12" r="1"/><circle cx="4.5" cy="18" r="1"/>"#
+        ),
         Icon::Eye => icon_svg!(
             r#"<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>"#
         ),

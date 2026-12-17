@@ -176,6 +176,49 @@ pub const REMOVE_ASK_ISSUE: &str = "Remove this card? The issue stays on GitHub.
 /// What an agent that waits for nothing is, on the map.
 pub const READY: &str = "ready";
 
+// ------------------------------------------------- the bar above the board
+//
+// Short names show on the buttons in a wide window; the longer words show
+// on hover at every width.
+
+pub const PROJECTS: &str = "Projects";
+pub const SHOW_PROJECTS: &str = "Show the projects";
+pub const HIDE_PROJECTS: &str = "Hide the projects";
+pub const BOARD: &str = "Board";
+pub const SHOW_BOARD: &str = "Show the board";
+pub const PLAN: &str = "Plan";
+pub const SHOW_PLAN: &str = "Show the plan and issues";
+pub const ALL_REPOS: &str = "All repos";
+pub const FIRST_REPOS: &str = "First 3 repos";
+pub const PICK_REPOS: &str = "Which repos the board shows";
+pub const FIND: &str = "Find";
+pub const FIND_HINT: &str = "Find a project, task, agent or action";
+pub const NEXT_HINT: &str = "Next thing that needs you";
+pub const MAP: &str = "Map";
+pub const SHOW_MAP: &str = "Show the team map";
+pub const HIDE_MAP: &str = "Hide the team map: plain board";
+pub const FIT: &str = "Fit";
+pub const FIT_BOARD: &str = "Fit the boards in the window";
+pub const REFRESH: &str = "Refresh";
+pub const SETTINGS: &str = "Settings";
+pub const PROJECT_SETTINGS: &str = "Project settings";
+pub const CHAT: &str = "Chat";
+pub const SHOW_CHAT: &str = "Show the chat";
+pub const HIDE_CHAT: &str = "Hide the chat";
+
+/// A hover text with the keys that do the same: "Project settings (Ctrl+,)".
+pub fn with_keys(what: &str, keys: &str) -> String {
+    format!("{what} ({keys})")
+}
+
+/// A project that waits for the user, on hover: "Acme Store: 2 need you".
+pub fn needs_you(project: &str, count: usize) -> String {
+    format!(
+        "{project}: {count} {}",
+        if count == 1 { "needs you" } else { "need you" }
+    )
+}
+
 /// A team lead on the map while its workers work: "3 working".
 pub fn workers_working(count: usize) -> String {
     format!("{count} working")
