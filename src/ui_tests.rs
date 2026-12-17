@@ -6942,3 +6942,26 @@ fn a_problem_card_has_no_spinner_and_shows_the_problem_once() {
         .count();
     assert_eq!(problem, 1, "{said:?}");
 }
+
+#[test]
+fn a_retry_shows_live_progress_in_place_of_the_problem() {
+    let mut app = demo_app();
+    app.state.show_map = false;
+    app.state.chat_open = false;
+    app.panes = [1.0, 0.0];
+    let title = "Send the gift card by email";
+    let state = |app: &App| crate::status::of_card(&app.state.projects[0], card_named(app, title));
+    assert!(state(&app).is_problem());
+
+    let turn = live_worker(&mut app, title);
+    stream_line(&mut app, turn, "Running cargo test --workspace");
+    assert!(crate::ui::spins(
+        &state(&app),
+        card_named(&app, title).kind,
+        false
+    ));
+    let size = iced::Size::new(1900.0, 1100.0);
+    let mut screen = Simulator::with_size(iced::Settings::default(), size, app.view());
+    assert!(screen.find("Running cargo test").is_ok());
+    assert!(screen.find("Testing").is_ok());
+}
