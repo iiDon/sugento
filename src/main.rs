@@ -1298,7 +1298,7 @@ pub struct App {
     panes: [f32; 2],
     /// How far each card's progress bar has grown (0 to 100); it eases to
     /// the card's percent when an agent changes it.
-    bars: HashMap<u64, f32>,
+    bars: HashMap<(usize, u64), f32>,
     /// The step states each card showed last, to see which step was just
     /// ticked done.
     seen_steps: HashMap<u64, Vec<card_design::StepState>>,
@@ -2088,7 +2088,12 @@ impl App {
         // Only explicit percentages animate. Read steps for the open popup,
         // without scanning every card's plan on each frame.
         match card.design.progress {
-            Some(goal) => self.bars.get(&card.id).copied().unwrap_or(f32::from(goal)),
+            Some(goal) => self
+                .state
+                .current
+                .and_then(|pi| self.bars.get(&(pi, card.id)))
+                .copied()
+                .unwrap_or(f32::from(goal)),
             None => f32::from(card_design::percent(&card.design).unwrap_or(0)),
         }
     }
@@ -2102,11 +2107,19 @@ impl App {
     /// True while any card part is still animating (bars or step ticks).
     pub fn card_motion(&self) -> bool {
         !self.step_pops.is_empty()
-            || self.state.projects.iter().flat_map(|p| &p.cards).any(|c| {
-                c.design
-                    .progress
-                    .is_some_and(|goal| self.bars.get(&c.id).is_some_and(|b| *b != f32::from(goal)))
-            })
+            || self
+                .progress_goals()
+                .any(|(id, goal)| self.bars.get(&id).is_some_and(|b| *b != goal))
+    }
+
+    // Card numbers start over in each project. Sharing one bar between two
+    // different goals would keep the fast tick running forever.
+    fn progress_goals(&self) -> impl Iterator<Item = ((usize, u64), f32)> {
+        self.state.projects.iter().enumerate().flat_map(|(pi, p)| {
+            p.cards
+                .iter()
+                .filter_map(move |c| Some(((pi, c.id), f32::from(c.design.progress?))))
+        })
     }
 
     /// Starts a pop for each step that turned done since the last look, and
@@ -2153,10 +2166,7 @@ impl App {
     /// Eases every bar towards its card's percent; a bar that is not shown
     /// is forgotten, so it starts again at the real value.
     fn grow_bars(&mut self) {
-        let cards = self.state.projects.iter().flat_map(|p| &p.cards);
-        let goals: HashMap<u64, f32> = cards
-            .filter_map(|c| Some((c.id, f32::from(c.design.progress?))))
-            .collect();
+        let goals: HashMap<_, _> = self.progress_goals().collect();
         self.bars.retain(|id, _| goals.contains_key(id));
         for (id, goal) in goals {
             let now = self.bars.entry(id).or_insert(goal);

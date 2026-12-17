@@ -3414,7 +3414,22 @@ fn the_progress_bar_grows_to_a_new_percent() {
     assert_eq!(shown(&app), 80.0);
     app.state.projects[0].cards[0].design.progress = None;
     let _ = app.update(Message::Tick);
-    assert!(!app.bars.contains_key(&id));
+    assert!(!app.bars.contains_key(&(0, id)));
+}
+
+#[test]
+fn the_same_card_number_in_two_projects_does_not_keep_the_fast_tick_alive() {
+    let mut app = demo_app();
+    app.ticks = 100;
+    let id = app.state.projects[0].cards[0].id;
+    app.state.projects[1].cards[0].id = id;
+    app.state.projects[0].cards[0].design.progress = Some(20);
+    app.state.projects[1].cards[0].design.progress = Some(80);
+    app.grow_bars();
+    assert_eq!(app.bar(&app.state.projects[0].cards[0]), 20.0);
+    app.state.current = Some(1);
+    assert_eq!(app.bar(&app.state.projects[1].cards[0]), 80.0);
+    assert_eq!(app.tick_interval(), SLOW_TICK);
 }
 
 /// The bar at its two ends: 0% and 100% both draw with their number.
@@ -5938,7 +5953,7 @@ fn live_board() -> App {
 fn the_popup_bar_fills_to_the_share_of_finished_steps() {
     let mut app = live_board();
     let mut card = card_named(&app, "Show balance in the header").clone();
-    app.bars.insert(card.id, 90.0);
+    app.bars.insert((0, card.id), 90.0);
     card.design.progress = None;
     assert_eq!(app.bar(&card), 40.0);
 }
