@@ -219,14 +219,13 @@ pub fn provider_mark<'a, Message: 'a>(provider: Provider, size: f32) -> Element<
 pub fn draw_provider_mark(frame: &mut Frame, provider: Provider, at: Point, size: f32, fade: f32) {
     match brand(provider) {
         Brand::OpenAi => {
-            // A dark disc as big as the file's clear space, so nothing of
-            // the circle behind shows inside it, then the whole file.
+            // Back the full square, including its transparent corners. Move
+            // outward so the backing clears the node's central initial.
             let file = size * 1.5 / BLOSSOM_SHARE;
-            frame.fill(&Path::circle(at, file / 2.0), BG.scale_alpha(fade));
-            frame.draw_svg(
-                Rectangle::new(at - Vector::new(file, file) / 2.0, Size::new(file, file)),
-                Svg::new(openai_blossom().clone()).opacity(fade),
-            );
+            let offset = file / 2.0 - size * 0.8;
+            let bounds = Rectangle::new(at - Vector::new(offset, offset), Size::new(file, file));
+            frame.fill_rectangle(bounds.position(), bounds.size(), BG);
+            frame.draw_svg(bounds, Svg::new(openai_blossom().clone()).opacity(fade));
         }
         Brand::Initial(initial, tint) => {
             frame.fill(&Path::circle(at, size + 1.5), BG.scale_alpha(fade));
@@ -359,10 +358,10 @@ mod tests {
         // Model chips (card pill, chat header, team popup, Settings Team
         // page) and the model picker's tool rows.
         let ui = file("ui.rs");
-        assert!(ui.contains("row![provider_mark(spec.provider, size + 3.0), name]"));
+        assert!(ui.contains("row![provider_mark(spec.provider, size * 1.25), name]"));
         assert!(ui.contains("container(model_chip(&agent.spec, z(SMALL)))"));
         assert!(ui.contains("model_chip(&agent.spec, text_size::CAPTION)"));
-        assert!(ui.contains("row![model_chip(spec, text_size::LABEL)]"));
+        assert!(ui.contains("container(model_chip(spec, text_size::LABEL))"));
         assert!(ui.contains("provider_mark(*provider, 18.0)"));
         // The map circles' corner badge.
         assert_eq!(ui.matches("mark: Some(agent.spec.provider)").count(), 2);

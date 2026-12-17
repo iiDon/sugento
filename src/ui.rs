@@ -14,7 +14,7 @@ use crate::board::MIN_COLUMN;
 use crate::card_design::{self, StepState};
 use crate::card_tools::Outcome;
 use crate::chatlog;
-use crate::icons::{Icon, icon, logo, provider_color, provider_mark};
+use crate::icons::{Brand, Icon, brand, icon, logo, provider_color, provider_mark};
 use crate::map::Spinner;
 use crate::map::{self, Cheer, Flow, Hop, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
@@ -3832,8 +3832,8 @@ fn model_chip<'a>(spec: &ModelSpec, size: f32) -> El<'a> {
         .size(size)
         .color(TEXT)
         .wrapping(text::Wrapping::None);
-    let chip = row![provider_mark(spec.provider, size + 3.0), name]
-        .spacing(size * 0.45)
+    let chip = row![provider_mark(spec.provider, size * 1.25), name]
+        .spacing(size * 0.5)
         .align_y(Center);
     tip(chip, words::full_model(spec))
 }
@@ -3843,15 +3843,19 @@ fn model_tag<'a>(agent: Option<&Agent>) -> El<'a> {
     let Some(agent) = agent else {
         return Space::new().width(z(0.0)).height(z(0.0)).into();
     };
+    let chip = container(model_chip(&agent.spec, z(SMALL))).padding([z(sp::S2), z(sp::S8)]);
+    // The fixed-height card leaves too little room for an outline around
+    // the full Blossom file. Keep the row height and leave its margin bare.
+    if brand(agent.spec.provider) == Brand::OpenAi {
+        return chip.into();
+    }
     let tint = tool_color(Some(agent));
-    container(model_chip(&agent.spec, z(SMALL)))
-        .padding([z(sp::S2), z(sp::S8)])
-        .style(panel(
-            tint.scale_alpha(0.10),
-            tint.scale_alpha(0.28),
-            radius::SM,
-        ))
-        .into()
+    chip.style(panel(
+        tint.scale_alpha(0.10),
+        tint.scale_alpha(0.28),
+        radius::SM,
+    ))
+    .into()
 }
 
 /// The colour of the tool an agent runs on.
@@ -7273,8 +7277,13 @@ pub(crate) fn codex_specs() -> Vec<&'static str> {
 /// One model of the recommended team, in a plain box: it is a summary, not
 /// a choice, so it does not take the chosen look.
 fn team_chip<'a>(spec: &ModelSpec) -> El<'a> {
+    let padding = if brand(spec.provider) == Brand::OpenAi {
+        [sp::S8, sp::S10]
+    } else {
+        sp::BUTTON_SM
+    };
     container(model_chip(spec, text_size::LABEL))
-        .padding(sp::BUTTON_SM)
+        .padding(padding)
         .style(panel(CARD, LINE, radius::MD))
         .into()
 }

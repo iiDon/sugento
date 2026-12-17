@@ -23,8 +23,8 @@ All of them are drawn by `brand()` in `src/icons.rs`. Checked 2026-12-17.
 - How we follow them:
   - The whole file is drawn, unchanged, in the white it was published in, on the dark theme.
   - The clear space built into the file is kept. On chips the file is drawn bigger than its
-    box, so only that empty space reaches past it. On the map it sits on a plain dark disc
-    as big as the file.
+    box, so only that empty space reaches past it. Card rows omit the outline around
+    Codex models. On the map a plain dark square backs the entire file.
   - It is never joined with text into a lockup, and there is no claim of partnership.
 - Why not the Codex logo: the Codex product logo is the Blossom plus the word "Codex", in one
   file that must not be cropped. At 12–16 px the word cannot be read.
