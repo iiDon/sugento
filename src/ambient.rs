@@ -17,6 +17,9 @@ use crate::Message;
 /// The time between two frames of slow motion: ten a second keep a pulse
 /// or a spinner smooth.
 pub const FRAME: Duration = Duration::from_millis(100);
+/// The time between two frames of fast motion (a slide, a glow, a flying
+/// spark): about 60 a second.
+pub const GLIDE: Duration = Duration::from_nanos(16_666_667);
 
 static START: OnceLock<Instant> = OnceLock::new();
 
@@ -30,15 +33,47 @@ pub fn clock() -> f32 {
 pub fn animate<'a>(content: impl Into<Element<'a, Message>>, live: bool) -> Element<'a, Message> {
     let content = content.into();
     if live {
-        iced::widget::stack![content, Element::new(Ticker)].into()
+        iced::widget::stack![
+            content,
+            Element::new(Ticker {
+                every: FRAME,
+                until: None
+            })
+        ]
+        .into()
     } else {
         content
     }
 }
 
+/// Like `animate`, for fast motion that ends by itself: about 60 frames a
+/// second until `until`, then none. `None`: nothing moves.
+pub fn glide<'a>(
+    content: impl Into<Element<'a, Message>>,
+    until: Option<Instant>,
+) -> Element<'a, Message> {
+    let content = content.into();
+    match until {
+        Some(until) => iced::widget::stack![
+            content,
+            Element::new(Ticker {
+                every: GLIDE,
+                until: Some(until)
+            })
+        ]
+        .into(),
+        None => content,
+    }
+}
+
 /// A canvas receives events even when scrolled out of view. Only a widget's
 /// update gets the viewport, so schedule frames here for all slow motion.
-struct Ticker;
+struct Ticker {
+    /// The time between two frames.
+    every: Duration,
+    /// No frames are asked for from this moment on.
+    until: Option<Instant>,
+}
 
 impl Widget<Message, Theme, Renderer> for Ticker {
     fn size(&self) -> Size<Length> {
@@ -62,8 +97,9 @@ impl Widget<Message, Theme, Renderer> for Ticker {
     ) {
         if let Event::Window(window::Event::RedrawRequested(now)) = event
             && layout.bounds().intersects(viewport)
+            && self.until.is_none_or(|until| *now < until)
         {
-            shell.request_redraw_at(*now + FRAME);
+            shell.request_redraw_at(*now + self.every);
         }
     }
 
