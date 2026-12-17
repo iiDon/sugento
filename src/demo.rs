@@ -827,3 +827,24 @@ pub fn end_cards(project: &mut Project) {
         }
     }
 }
+
+/// `--quote`: in the open chat, a message the user sent earlier with a quote
+/// of a reply, then Ctrl+R once, so the agent's last reply waits over the box.
+pub fn quote_reply(app: &mut App) {
+    let replies = app.replies_here();
+    let Some(earlier) = replies.iter().rev().nth(1).or(replies.last()) else {
+        return;
+    };
+    let sent = crate::quote::with_quote("Yes, go ahead with that.", earlier);
+    let thread = app.open_thread();
+    let (Some(at), Some(id)) = (app.state.current, app.selected) else {
+        return;
+    };
+    if let Some(agent) = app.state.projects.get_mut(at).and_then(|p| p.agent_mut(id)) {
+        agent.push(Who::User, sent);
+        if let Some(entry) = agent.transcript.last_mut() {
+            entry.thread = thread;
+        }
+    }
+    let _ = app.update(Message::QuoteReply);
+}

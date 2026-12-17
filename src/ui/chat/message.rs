@@ -180,13 +180,18 @@ pub fn bar<'a>() -> El<'a> {
         .into()
 }
 
-/// The Quote button and the Copy button of a message.
-fn copy_and_quote<'a>(words: &str) -> El<'a> {
+/// The Quote button and the Copy button of a message. With part of the words
+/// `picked` (selected), Quote takes only that part.
+fn copy_and_quote<'a>(words: &str, picked: Option<&str>) -> El<'a> {
+    let (label, quote) = match picked {
+        Some(picked) => (crate::words::QUOTE_SELECTION, picked),
+        None => (crate::words::QUOTE, words),
+    };
     row![
-        button(text("Quote").size(11).color(MUTED))
+        button(text(label).size(11).color(MUTED))
             .padding([3, 6])
             .style(ghost(false))
-            .on_press(Message::QuoteWords(words.to_owned())),
+            .on_press(Message::QuoteWords(quote.to_owned())),
         copy_button(words),
     ]
     .align_y(Center)
@@ -298,16 +303,26 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
     } else {
         (None, words)
     };
+    // Words selected in the message: Quote takes only those.
+    let picked = if from_user {
+        look.texts.selected(true, words)
+    } else {
+        look.texts
+            .selected(false, words)
+            .or_else(|| chatlog::cut(words).and_then(|first| look.texts.selected(false, first)))
+    };
+    let picked = picked.as_deref();
     let mut all = Column::new().spacing(6);
     if !look.stacked {
         let mut head = header(look.project, said);
         if !words.is_empty() {
             head = if from_user {
-                row![space::horizontal(), copy_and_quote(words), head]
+                row![space::horizontal(), copy_and_quote(words, picked), head]
                     .spacing(6)
                     .align_y(Center)
             } else {
-                head.push(space::horizontal()).push(copy_and_quote(words))
+                head.push(space::horizontal())
+                    .push(copy_and_quote(words, picked))
             };
         } else if from_user {
             head = row![space::horizontal(), head];
@@ -350,7 +365,7 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
         }
         // Without a header the copy button sits beside the bubble.
         if look.stacked {
-            line = line.push(copy_and_quote(words));
+            line = line.push(copy_and_quote(words, picked));
         }
         all = all.push(line.push(bubble));
         return container(all.max_width(WIDEST)).align_right(Fill).into();
@@ -371,7 +386,7 @@ pub fn view<'a>(look: Look<'a, '_>, said: &Row<'a>, mine: bool) -> El<'a> {
             }
         };
         all = all.push(if look.stacked {
-            row![container(body).width(Fill), copy_and_quote(words)]
+            row![container(body).width(Fill), copy_and_quote(words, picked)]
                 .spacing(6)
                 .into()
         } else {

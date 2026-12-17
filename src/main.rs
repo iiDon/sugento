@@ -1168,6 +1168,9 @@ pub enum Message {
     QuoteWords(String),
     /// Take the quote out of the message box.
     RemoveQuote,
+    /// Ctrl+R in the message box: quote the agent's last reply in this chat;
+    /// pressed again, the reply before it.
+    QuoteReply,
     /// Open a sent image in the system's viewer.
     OpenImage(String),
     Stop(AgentId),
@@ -3307,6 +3310,12 @@ impl App {
             .then_some(quoted.words.as_str())
     }
 
+    /// What the agent and other agents said in the open chat, as it shows
+    /// them, oldest first: what Ctrl+R quotes.
+    fn replies_here(&self) -> Vec<String> {
+        ui::chat::replies(self)
+    }
+
     /// Takes the quote out; words from another chat are dropped, not sent.
     fn take_quote(&mut self) -> Option<String> {
         let here = self.quote_here().map(str::to_owned);
@@ -3395,6 +3404,7 @@ impl App {
                     | Message::RemoveImage(_)
                     | Message::QuoteWords(_)
                     | Message::RemoveQuote
+                    | Message::QuoteReply
                     | Message::OpenImage(_)
                     | Message::ToggleSteps(..)
                     | Message::ChatScrolled(..)
@@ -3470,6 +3480,14 @@ impl App {
                         demo::end_cards(&mut self.state.projects[0]);
                     }
                     demo::sync(&mut self.state.projects[0]);
+                    // `--quote` shows a quote-reply in the open chat once the
+                    // demo has settled: one sent earlier, then Ctrl+R once.
+                    if before < END_AT
+                        && ticks >= END_AT
+                        && std::env::args().any(|arg| arg == "--quote")
+                    {
+                        demo::quote_reply(self);
+                    }
                 }
                 // Some card states depend on time passing, so look again now and then.
                 if crossed(before, ticks, 60, 0) && !self.demo {
@@ -4937,6 +4955,8 @@ impl App {
                 Task::none()
             }
             Message::QuoteWords(words) => {
+                // The selection it may have come from has done its job.
+                self.chat_rows.texts.deselect();
                 self.quote = self.here().map(|(project, agent, thread)| Quoted {
                     project,
                     agent,
@@ -4948,6 +4968,20 @@ impl App {
             Message::RemoveQuote => {
                 self.quote = None;
                 Task::none()
+            }
+            Message::QuoteReply => {
+                let replies = self.replies_here();
+                let now = self.quote_here();
+                // Again on a quoted reply: the one before it, round to the newest.
+                let at = now
+                    .and_then(|now| replies.iter().rposition(|said| said == now.trim()))
+                    .and_then(|at| at.checked_sub(1))
+                    .or(replies.len().checked_sub(1));
+                let words = at.map(|at| replies[at].clone());
+                match words {
+                    Some(words) => self.apply_message(Message::QuoteWords(words)),
+                    None => Task::none(),
+                }
             }
             Message::RemoveImage(index) => {
                 if index < self.images.len() {

@@ -102,6 +102,26 @@ fn shown(app: &App) -> Option<(&Project, &Agent)> {
     Some((project, project.agent(app.selected?)?))
 }
 
+/// What the agent and other agents said in the open chat, as it lists them
+/// (its thread and chip), oldest first: what Ctrl+R quotes.
+pub fn replies(app: &App) -> Vec<String> {
+    let Some((project, agent)) = shown(app) else {
+        return Vec::new();
+    };
+    let list = List::new(app, project, agent);
+    list.items
+        .iter()
+        .filter_map(|item| match *item {
+            Item::Entry(at) => list.rows[at].entry,
+            _ => None,
+        })
+        .filter(|entry| matches!(entry.who, Who::Agent | Who::From(_)))
+        .map(|entry| chatlog::copy_text(entry).trim())
+        .filter(|words| !words.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Scrolls the message a jump goes to into the middle of the chat. Asked again
 /// as the rows on the way get their real heights.
 pub fn follow(app: &App) -> Task<Message> {
@@ -283,6 +303,12 @@ pub fn sync(app: &mut App) {
             let plain = entry.who == Who::User;
             // A long reply is also shown cut, until it is opened.
             let words = asked.unwrap_or(&entry.text);
+            // The user's words are shown without their images and quote.
+            let words = if plain {
+                crate::quote::split_quote(crate::paste::split_attached(words).0).1
+            } else {
+                words
+            };
             [Some(words), chatlog::cut(words)]
                 .into_iter()
                 .flatten()

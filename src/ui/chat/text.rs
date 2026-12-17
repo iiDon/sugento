@@ -110,6 +110,14 @@ impl Texts {
         if action.is_edit() {
             return;
         }
+        // A new selection somewhere ends the old one, which is no longer drawn
+        // and so must not be what Quote takes.
+        if matches!(
+            action,
+            Action::Click(_) | Action::SelectWord | Action::SelectLine | Action::SelectAll
+        ) {
+            self.deselect_but(Some((key, part, editor)));
+        }
         if let Some(editor) = self
             .0
             .get_mut(&key)
@@ -117,6 +125,43 @@ impl Texts {
             .and_then(|part| part.editors.get_mut(editor))
         {
             editor.content.perform(action);
+        }
+    }
+
+    /// The words selected in a message, when there are any.
+    pub fn selected(&self, plain: bool, source: &str) -> Option<String> {
+        let parts = self.0.get(&key(plain, source))?;
+        let picked: Vec<String> = parts
+            .iter()
+            .flat_map(|part| &part.editors)
+            .filter_map(|editor| editor.content.selection())
+            .filter(|words| !words.trim().is_empty())
+            .collect();
+        (!picked.is_empty()).then(|| picked.join("\n"))
+    }
+
+    /// Whether these words are shown as selectable text.
+    #[cfg(test)]
+    pub fn holds(&self, plain: bool, source: &str) -> bool {
+        self.0.contains_key(&key(plain, source))
+    }
+
+    /// Ends every selection.
+    pub fn deselect(&mut self) {
+        self.deselect_but(None);
+    }
+
+    /// Ends every selection but the one in `keep` (message, block, editor).
+    fn deselect_but(&mut self, keep: Option<(u64, usize, usize)>) {
+        for (&key, parts) in &mut self.0 {
+            for (at, part) in parts.iter_mut().enumerate() {
+                for (index, editor) in part.editors.iter_mut().enumerate() {
+                    if keep != Some((key, at, index)) && editor.content.selection().is_some() {
+                        let start = iced::widget::text_editor::Motion::DocumentStart;
+                        editor.content.perform(Action::Move(start));
+                    }
+                }
+            }
         }
     }
 
@@ -396,5 +441,22 @@ mod tests {
         assert!(texts.0[&key][0].editors[0].content.selection().is_some());
         let plain = &texts.0[&super::key(true, "**x**")][0].editors[0];
         assert_eq!(plain.content.text(), "**x**");
+    }
+
+    /// What Quote takes: the words selected in a message, and only the newest
+    /// selection, since an older one is no longer drawn.
+    #[test]
+    fn only_the_newest_selection_is_taken() {
+        let mut texts = Texts::default();
+        let (one, two) = ("First reply", "Second reply");
+        texts.sync([(false, one), (true, two)].into_iter());
+        assert_eq!(texts.selected(false, one), None);
+        texts.perform(key(false, one), 0, 0, Action::SelectAll);
+        assert_eq!(texts.selected(false, one).as_deref(), Some("First reply"));
+        texts.perform(key(true, two), 0, 0, Action::SelectAll);
+        assert_eq!(texts.selected(false, one), None, "the old one ended");
+        assert_eq!(texts.selected(true, two).as_deref(), Some("Second reply"));
+        texts.deselect();
+        assert_eq!(texts.selected(true, two), None);
     }
 }

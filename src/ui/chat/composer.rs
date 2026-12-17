@@ -3,6 +3,8 @@
 //!
 //! Enter sends (while the agent works, that steers it), Shift+Enter starts a
 //! new line, Up and Down bring back what was said before, Escape twice stops.
+//! Ctrl+R quotes the agent's last reply (again: the one before), and
+//! Backspace in an empty box takes the quote out.
 
 use crate::focus::button;
 use iced::keyboard::{Key, key::Named};
@@ -67,16 +69,24 @@ fn at_edge(editor: &Content, older: bool) -> bool {
 }
 
 /// The keys of the message box: Tab takes the ghost text, Enter sends, a paste is handled by the app, so
-/// an image can be attached, and Up or Down may recall. Every other key does
-/// its usual job.
+/// an image can be attached, and Up or Down may recall. Ctrl+R quotes a reply;
+/// Backspace takes the quote out when `unquote` (a quote and an empty box).
+/// Every other key does its usual job.
 fn keys(
     press: KeyPress,
     busy: bool,
     ghost: Option<&str>,
+    unquote: bool,
     recalls: impl Fn(bool) -> bool,
 ) -> Option<Binding<Message>> {
     let plain = press.modifiers.is_empty();
+    if is_reply_key(&press) {
+        return Some(Binding::Custom(Message::QuoteReply));
+    }
     match press.key {
+        Key::Named(Named::Backspace) if plain && unquote => {
+            return Some(Binding::Custom(Message::RemoveQuote));
+        }
         // Tab takes the ghost text of an empty box. Any other time it is left
         // alone, so it moves the keyboard focus on (see `focus.rs`).
         Key::Named(Named::Tab) if plain && ghost.is_some() => {
@@ -100,6 +110,19 @@ fn keys(
     match Binding::from_key_press(press) {
         Some(Binding::Paste) => Some(Binding::Custom(Message::PasteKey)),
         other => other,
+    }
+}
+
+/// Ctrl+R (Cmd+R on a Mac). On another layout (Arabic, Greek...) the key's
+/// place on the keyboard counts, as for the other shortcuts.
+fn is_reply_key(press: &KeyPress) -> bool {
+    use iced::keyboard::key::{Code, Physical};
+    if press.modifiers != iced::keyboard::Modifiers::COMMAND {
+        return false;
+    }
+    match &press.key {
+        Key::Character(c) if c.is_ascii() => c.eq_ignore_ascii_case("r"),
+        _ => press.physical_key == Physical::Code(Code::KeyR),
     }
 }
 
@@ -288,6 +311,8 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     // The ghost text: what the agent proposed, or else a question from the
     // board. Only an empty box shows it.
     let hint_ghost: Option<&'a str> = suggestion_for(app, agent);
+    let quoted = app.quote_here().is_some();
+    let unquote = quoted && app.input.is_empty();
     // Stop and Send sit inside the box.
     let editor = iced::widget::text_editor(&app.editor)
         .id(crate::focus::COMPOSER)
@@ -298,7 +323,7 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         })
         .on_action(Message::Edit)
         .key_binding(move |press| {
-            keys(press, agent.busy, hint_ghost, |older| {
+            keys(press, agent.busy, hint_ghost, unquote, |older| {
                 at_edge(&app.editor, older) && recall(agent, &app.input, older).is_some()
             })
         })
@@ -312,16 +337,18 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
             look.value = TEXT;
             look
         });
-    let (tips, ink) = if hint_ghost.is_some() && !agent.busy {
-        ("Tab takes the suggestion  ·  Enter sends", MUTED)
+    let (tips, ink) = if quoted && !agent.busy {
+        (crate::words::quote_keys(), MUTED)
+    } else if hint_ghost.is_some() && !agent.busy {
+        ("Tab takes the suggestion  ·  Enter sends".to_owned(), MUTED)
     } else if !agent.busy {
-        ("Enter sends  ·  Shift+Enter: new line", MUTED)
+        ("Enter sends  ·  Shift+Enter: new line".to_owned(), MUTED)
     } else if app.stop_armed(agent.id) {
-        ("Press Esc again to stop", ORANGE)
+        ("Press Esc again to stop".to_owned(), ORANGE)
     } else if app.has_live_turn(agent.id) {
-        (crate::words::LIVE_KEYS, MUTED)
+        (crate::words::LIVE_KEYS.to_owned(), MUTED)
     } else {
-        (crate::words::BUSY_KEYS, MUTED)
+        (crate::words::BUSY_KEYS.to_owned(), MUTED)
     };
     let mut buttons = row![text(tips).size(SMALL).color(ink), space::horizontal()]
         .spacing(8)
@@ -437,11 +464,11 @@ mod tests {
     }
 
     fn pressed(key: KeyPress) -> Option<Binding<Message>> {
-        keys(key, false, None, |_| false)
+        keys(key, false, None, false, |_| false)
     }
 
     fn pressed_while_busy(key: KeyPress) -> Option<Binding<Message>> {
-        keys(key, true, None, |_| false)
+        keys(key, true, None, false, |_| false)
     }
 
     fn tab() -> KeyPress {
@@ -450,17 +477,17 @@ mod tests {
 
     #[test]
     fn tab_takes_the_ghost_text_only_when_there_is_one() {
-        let taken = keys(tab(), false, Some("Go on"), |_| false);
+        let taken = keys(tab(), false, Some("Go on"), false, |_| false);
         assert!(matches!(taken, Some(Binding::Custom(Message::Input(t))) if t == "Go on"));
         // No ghost text: the key is not ours, so it moves the focus on.
         assert!(!matches!(
-            keys(tab(), false, None, |_| false),
+            keys(tab(), false, None, false, |_| false),
             Some(Binding::Custom(_))
         ));
         // Shift+Tab always walks the focus back.
         let back = press(Key::Named(Named::Tab), Code::Tab, Modifiers::SHIFT, "");
         assert!(!matches!(
-            keys(back, false, Some("Go on"), |_| false),
+            keys(back, false, Some("Go on"), false, |_| false),
             Some(Binding::Custom(_))
         ));
     }
@@ -475,6 +502,44 @@ mod tests {
             pressed(enter(Modifiers::CTRL)),
             Some(Binding::Custom(Message::Send))
         ));
+    }
+
+    #[test]
+    fn ctrl_r_quotes_a_reply_and_backspace_takes_the_quote_out() {
+        let r = |modifiers, code| press(Key::Character("r".into()), code, modifiers, "r");
+        let binding = pressed(r(Modifiers::COMMAND, Code::KeyR));
+        assert!(matches!(
+            binding,
+            Some(Binding::Custom(Message::QuoteReply))
+        ));
+        assert!(matches!(
+            pressed(r(Modifiers::empty(), Code::KeyR)),
+            Some(Binding::Insert('r'))
+        ));
+        // On an Arabic layout the key's place counts.
+        let arabic = press(
+            Key::Character("ق".into()),
+            Code::KeyR,
+            Modifiers::COMMAND,
+            "ق",
+        );
+        assert!(matches!(
+            pressed(arabic),
+            Some(Binding::Custom(Message::QuoteReply))
+        ));
+        let back = || {
+            press(
+                Key::Named(Named::Backspace),
+                Code::Backspace,
+                Modifiers::empty(),
+                "",
+            )
+        };
+        assert!(matches!(
+            keys(back(), false, None, true, |_| false),
+            Some(Binding::Custom(Message::RemoveQuote))
+        ));
+        assert!(matches!(pressed(back()), Some(Binding::Backspace)));
     }
 
     #[test]
@@ -502,7 +567,7 @@ mod tests {
 
     #[test]
     fn up_recalls_only_when_it_may() {
-        let binding = keys(up(), false, None, |older| older);
+        let binding = keys(up(), false, None, false, |older| older);
         assert!(matches!(
             binding,
             Some(Binding::Custom(Message::Recall(true)))
