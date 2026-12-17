@@ -2048,6 +2048,84 @@ impl Keys<'_> {
     }
 }
 
+#[test]
+fn rtl_composer_highlight_joins_the_two_caret_positions() {
+    use iced::advanced::text::{self, Editor};
+    use iced::widget::text_editor::{Action, Motion, Selection};
+    let mut editor = <iced::Renderer as text::Renderer>::Editor::with_text("مرحبا بالعالم");
+    editor.update(
+        iced::Size::new(500.0, 80.0),
+        iced::Font::DEFAULT,
+        iced::Pixels(14.0),
+        text::LineHeight::default(),
+        text::Wrapping::default(),
+        &mut text::highlighter::PlainText,
+    );
+    let caret = |selection| match selection {
+        Selection::Caret(point) => point.x,
+        _ => panic!("expected caret"),
+    };
+    let home = caret(editor.selection());
+    assert!((498.0..500.0).contains(&home));
+    editor.perform(Action::Move(Motion::End));
+    let end = caret(editor.selection());
+    assert!(end < home && end > 250.0);
+    editor.perform(Action::Select(Motion::Home));
+    let Selection::Range(spans) = editor.selection() else {
+        panic!("expected selection");
+    };
+    assert_eq!(spans.len(), 1);
+    assert!((spans[0].x - end).abs() < 1.0);
+    assert!((spans[0].x + spans[0].width - home).abs() <= 1.1);
+}
+
+#[test]
+fn rtl_composer_navigation_and_selection() {
+    use iced::widget::text_editor::{Action, Motion};
+    let mut app = demo_app();
+    app.selected = Some(app.state.projects[0].agents[1].id);
+    let edit = |app: &mut App, action| {
+        let _ = app.update(Message::Edit(action));
+        app.editor.cursor().position.column
+    };
+    let draw = |app: &App, name| {
+        let mut keys = Keys::new(app.view());
+        keys.tab(true); // Nonempty input enables Send, the last focus stop.
+        keys.tab(true); // Composer
+        if let Ok(dir) = std::env::var("SUGENTO_EVIDENCE") {
+            keys.save(&dir, name);
+        }
+    };
+    let text = "مرحبا بالعالم";
+    let _ = app.update(Message::Input(text.into()));
+    draw(&app, "rtl-end");
+    assert_eq!(edit(&mut app, Action::Move(Motion::Home)), 0);
+    assert_eq!(edit(&mut app, Action::Move(Motion::Left)), "م".len());
+    assert_eq!(edit(&mut app, Action::Move(Motion::Right)), 0);
+    assert_eq!(edit(&mut app, Action::Move(Motion::End)), text.len());
+    for _ in "بالعالم".chars() {
+        edit(&mut app, Action::Move(Motion::Right));
+    }
+    draw(&app, "rtl-caret");
+    edit(&mut app, Action::Select(Motion::End));
+    assert_eq!(app.editor.selection().as_deref(), Some("بالعالم"));
+    draw(&app, "rtl-selection");
+    assert_eq!(edit(&mut app, Action::Move(Motion::Left)), text.len());
+    edit(&mut app, Action::Select(Motion::Home));
+    assert_eq!(edit(&mut app, Action::Move(Motion::Right)), 0);
+
+    let _ = app.update(Message::Input("مرحبا Rust اليوم".into()));
+    edit(&mut app, Action::Move(Motion::Home));
+    for _ in "مرحبا ".chars() {
+        edit(&mut app, Action::Move(Motion::Left));
+    }
+    for _ in 0..4 {
+        edit(&mut app, Action::Select(Motion::Left));
+    }
+    assert_eq!(app.editor.selection().as_deref(), Some("Rust"));
+    draw(&app, "rtl-mixed");
+}
+
 /// Pictures for the pull request, only when SUGENTO_EVIDENCE names a folder:
 /// the focus ring on a toolbar button, on a card, and on the chat box.
 #[test]

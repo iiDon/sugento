@@ -73,3 +73,7 @@ iced_runtime = "=0.14.0"
 png = "0.18"
 # A socket that is bound but never listening: a port that refuses for sure.
 socket2 = "0.6"
+
+# iced 0.14 sums advances from x=0 even for right-aligned Arabic (#435).
+[patch.crates-io]
+iced_graphics = { path = "vendor/iced_graphics" }
