@@ -76,6 +76,9 @@ impl Watch {
             current.and_then(|place| Some((place, digest::attention(projects.get(place)?, now))));
         let mut next = HashMap::new();
         if let Some((place, lines)) = &lines {
+            if lines.len() <= ROWS {
+                self.open = false;
+            }
             // Another project's rows are forgotten: opening it again does
             // not light up what was there all along.
             let fresh = self.built.as_ref().is_some_and(|(at, _)| at == place);
@@ -222,7 +225,7 @@ pub fn view<'a>(app: &'a App, project: &'a Project, agent: &'a Agent) -> El<'a> 
     }))
     .spacing(sp::S2);
     let mut strip = Column::new().spacing(sp::S2);
-    strip = if watch.open {
+    strip = if watch.open && lines.len() > ROWS {
         strip.push(container(scrollable(list).width(Fill)).max_height(OPEN_HIGH))
     } else {
         strip.push(list)

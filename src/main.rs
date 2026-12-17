@@ -3071,7 +3071,13 @@ impl App {
         } else {
             Task::none()
         };
+        let project = self.project().map(|p| p.key);
         let task = self.apply(message);
+        // A deletion can put a different project at the very same index.
+        // Drop both the cached rows and their expansion before the next draw.
+        if self.project().map(|p| p.key) != project {
+            self.strip = Default::default();
+        }
         if check_palette && self.palette.open {
             self.refresh_palette();
         }
