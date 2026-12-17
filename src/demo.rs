@@ -375,6 +375,9 @@ pub fn columns(project: &mut Project, count: usize) {
     project.refresh_cards();
 }
 
+/// What the old work folders of the demo take on disk, for Settings.
+pub const BUILD_BYTES: u64 = 2_254_857_830;
+
 pub fn state() -> State {
     let repos = ["web", "api", "mobile"];
     let mut project = Project {

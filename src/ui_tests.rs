@@ -44,6 +44,9 @@ fn interact_sized(
     units
 }
 
+/// A window tall enough to show a whole settings page without scrolling.
+const TALL: iced::Size = iced::Size::new(1400.0, 2400.0);
+
 fn names(app: &App) -> Vec<String> {
     app.state.projects[0]
         .columns
@@ -67,9 +70,9 @@ fn a_column_is_added_by_hand_and_renamed() {
     });
     assert_eq!(app.settings.as_ref().unwrap().page, 2);
 
-    // "Add a column for: Work".
+    // "Add a column: Working".
     interact(&mut app, |screen| {
-        screen.click("Work").expect("the Work button");
+        screen.click("Working").expect("the Working button");
     });
     let added = names(&app);
     assert_eq!(added.len(), before.len() + 1);
@@ -141,7 +144,7 @@ fn click_icon(screen: &mut Simulator<'_, Message>, row: &str, nth: usize) {
 }
 
 #[test]
-fn the_old_chat_view_is_switched_on_and_off_in_settings() {
+fn the_old_chat_view_is_switched_off_in_settings_and_hidden_once_off() {
     let mut app = demo_app();
     // The chat of a lead with mail has chips above it in the new view only.
     let lead = app.state.projects[0].agents[1].id;
@@ -160,13 +163,30 @@ fn the_old_chat_view_is_switched_on_and_off_in_settings() {
         interact(app, |screen| {
             screen.click("App").expect("the App page button");
         });
-        assert_eq!(app.settings.as_ref().unwrap().page, 4);
+        assert_eq!(app.settings.as_ref().unwrap().page, crate::ui::PAGE_APP);
     };
+    open_app_page(&mut app);
+    // An internal switch: not on the page while it is off (#463).
+    let shown = |app: &mut App| {
+        let mut found = false;
+        interact_sized(app, TALL, |screen| {
+            found = screen.find("Use the old chat view").is_ok();
+        });
+        found
+    };
+    assert!(!shown(&mut app));
+    // Someone who had it on can still turn it off there.
+    let _ = app.update(Message::ToggleOldChat);
+    assert!(app.state.old_chat);
+    assert!(shown(&mut app));
+    let _ = app.update(Message::CloseSettings);
+    assert!(!chips(&mut app), "the old view has no chips");
+    let _ = app.update(Message::OpenSettings);
     open_app_page(&mut app);
     // The switch is the only control of the page that is not text: find its
     // row by the label and click the switch at the right end of it.
     let click_switch = |app: &mut App| {
-        interact(app, |screen| {
+        interact_sized(app, TALL, |screen| {
             let label = screen.find("Use the old chat view").unwrap().bounds();
             let (right, y) = (label.x + label.width, label.center_y());
             let found = screen.find(|c: Candidate<'_>| {
@@ -183,14 +203,8 @@ fn the_old_chat_view_is_switched_on_and_off_in_settings() {
         });
     };
     click_switch(&mut app);
-    assert!(app.state.old_chat);
-    let _ = app.update(Message::CloseSettings);
-    assert!(!chips(&mut app), "the old view has no chips");
-
-    let _ = app.update(Message::OpenSettings);
-    open_app_page(&mut app);
-    click_switch(&mut app);
     assert!(!app.state.old_chat);
+    assert!(!shown(&mut app));
     let _ = app.update(Message::CloseSettings);
     assert!(chips(&mut app));
 }
@@ -614,7 +628,7 @@ fn columns_are_moved_and_removed_by_hand() {
     });
     // A second column of a kind, so that one of them may be removed.
     interact(&mut app, |screen| {
-        screen.click("Work").expect("the Work button");
+        screen.click("Working").expect("the Working button");
     });
     let start = names(&app);
     assert!(start.len() >= 3 && start.last().unwrap() != "New column");
@@ -749,12 +763,8 @@ fn the_decision_mode_is_chosen_with_the_segmented_control() {
     } else {
         ("Autopilot", model::Mode::Autopilot)
     };
-    // Keep the three repos and reach the control through the page's scrollable.
+    // The control is in the first group of the Project page.
     interact_sized(&mut app, iced::Size::new(1200.0, 800.0), |screen| {
-        screen.point_at(iced::Point::new(800.0, 450.0));
-        screen.simulate([iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
-            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -2000.0 },
-        })]);
         screen.click(click).expect("the other side of the control");
     });
     assert_eq!(app.state.projects[0].mode, want);
@@ -855,7 +865,11 @@ fn saved_shows_at_the_changed_field_only_and_does_not_move_the_page() {
     let repos_y = |app: &mut App| {
         let mut y = 0.0;
         interact(app, |screen| {
-            y = screen.find("Repos").expect("the Repos label").bounds().y;
+            y = screen
+                .find("Decisions")
+                .expect("the Decisions label")
+                .bounds()
+                .y;
         });
         y
     };
@@ -4764,16 +4778,15 @@ fn the_live_session_switch_is_on_by_default_and_turns_off_in_settings() {
     app.demo = false;
     app.state.projects[0].live_session = true;
     let _ = app.update(Message::OpenSettings);
+    // It is about speed, not a permission (#463).
     interact(&mut app, |screen| {
-        screen
-            .click("Permissions")
-            .expect("the Permissions page button");
+        screen.click("Speed").expect("the Speed page button");
     });
     let page = app.settings.as_ref().unwrap().page;
-    assert_eq!(page, 3);
+    assert_eq!(page, crate::ui::PAGE_SPEED);
     let mut help = false;
     interact(&mut app, |screen| {
-        help = screen.find("Live session").is_ok()
+        help = screen.find("Faster replies").is_ok()
             && screen
                 .find(|c: Candidate<'_>| match c {
                     Candidate::Text { content, .. } => {
@@ -4795,7 +4808,7 @@ fn the_live_session_switch_is_on_by_default_and_turns_off_in_settings() {
     };
     shot(&mut app, "live-on");
     interact(&mut app, |screen| {
-        let label = screen.find("Live session").unwrap().bounds();
+        let label = screen.find("Faster replies").unwrap().bounds();
         let (right, y) = (label.x + label.width, label.center_y());
         let found = screen.find(|c: Candidate<'_>| {
             let b = c.bounds();
@@ -5656,7 +5669,7 @@ fn seed_folders_are_added_and_removed_in_settings() {
     app.state = demo::state();
     let _ = app.update(Message::OpenSettings);
     interact(&mut app, |screen| {
-        screen.click("Repos").expect("the Repos page button");
+        screen.click("Speed").expect("the Speed page button");
     });
     let list = |app: &App| app.state.projects[0].repos[0].seed_folders.clone();
     let hint = "Folder, for example node_modules";
@@ -7151,4 +7164,177 @@ fn a_row_of_the_chat_strip_opens_its_card() {
             .any(|m| matches!(m, Message::OpenCard(id) if *id == card)),
         "{messages:?}"
     );
+}
+
+// ---- Settings: one home per setting (#463) ----
+
+/// Every text on one settings page, in a window tall enough for all of it.
+fn settings_texts(app: &mut App, page: usize) -> Vec<(String, iced::Rectangle)> {
+    let _ = app.update(Message::SettingsPage(page));
+    texts_at(app, TALL)
+}
+
+#[test]
+fn each_setting_is_drawn_on_exactly_one_settings_page() {
+    use crate::ui::{SETTINGS_PAGES, SETTINGS_ROWS};
+    let mut app = demo_app();
+    let _ = app.update(Message::OpenSettings);
+    // Each page renders headless, with its title and its line under it.
+    let pages: Vec<Vec<String>> = (0..SETTINGS_PAGES.len())
+        .map(|page| {
+            let texts: Vec<String> = settings_texts(&mut app, page)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect();
+            assert!(texts.iter().any(|t| t == SETTINGS_PAGES[page].about));
+            texts
+        })
+        .collect();
+    for (home, name) in SETTINGS_ROWS {
+        let on: Vec<&str> = pages
+            .iter()
+            .enumerate()
+            .filter(|(_, texts)| texts.iter().any(|t| t == name))
+            .map(|(page, _)| SETTINGS_PAGES[page].name)
+            .collect();
+        assert_eq!(on, [SETTINGS_PAGES[home].name], "\"{name}\" is on {on:?}");
+    }
+    // The things that moved are gone from their old pages.
+    let on = |page: usize, words: &str| pages[page].iter().any(|t| t.contains(words));
+    use crate::ui::{PAGE_APP, PAGE_BOARD, PAGE_PERMISSIONS, PAGE_PROJECT, PAGE_SPEED};
+    assert!(!on(PAGE_BOARD, "Free") && on(PAGE_PROJECT, "Free up"));
+    assert!(!on(PAGE_PERMISSIONS, "Faster replies") && on(PAGE_SPEED, "Faster replies"));
+    assert!(!on(PAGE_PROJECT, "Copy built files"));
+    assert!(!on(PAGE_APP, "Use the old chat view"));
+    // No setting needs a hidden trick.
+    assert!(!pages.iter().flatten().any(|t| t.contains("− at 1")));
+}
+
+#[test]
+fn the_settings_header_says_all_projects_on_the_app_page_only() {
+    use crate::ui::SETTINGS_PAGES;
+    let mut app = demo_app();
+    let name = app.state.projects[0].name.clone();
+    let _ = app.update(Message::OpenSettings);
+    for (page, entry) in SETTINGS_PAGES.iter().enumerate() {
+        let texts = settings_texts(&mut app, page);
+        // The header is the bar at the top of the window.
+        let header = |words: &str| texts.iter().any(|(t, at)| t == words && at.y < 60.0);
+        assert_eq!(
+            header(crate::words::ALL_PROJECTS),
+            entry.everywhere,
+            "{}",
+            entry.name
+        );
+        assert_eq!(header(&name), !entry.everywhere, "{}", entry.name);
+    }
+}
+
+#[test]
+fn the_speed_legend_shows_only_with_measured_tasks() {
+    let legend = "Message: waiting to start";
+    let has = |app: &mut App| {
+        settings_texts(app, crate::ui::PAGE_SPEED)
+            .iter()
+            .any(|(t, _)| t.starts_with(legend))
+    };
+    let mut app = demo_app();
+    for card in &mut app.state.projects[0].cards {
+        card.metrics = Default::default();
+    }
+    let _ = app.update(Message::OpenSettings);
+    assert!(!has(&mut app));
+    let card = &mut app.state.projects[0].cards[0];
+    card.metrics.since = 1;
+    assert!(has(&mut app));
+}
+
+#[test]
+fn every_settings_entry_of_the_palette_opens_its_page() {
+    use crate::palette::{Go, Msg, items, messages};
+    use crate::shortcuts::Shortcut as S;
+    use crate::ui::{PAGE_SPEED, SETTINGS_PAGES, SETTINGS_ROWS};
+    let app = demo_app();
+    let all = items(&app);
+    let wanted = SETTINGS_PAGES
+        .iter()
+        .enumerate()
+        .map(|(page, p)| (page, format!("Settings: {}", p.name)))
+        .chain(
+            SETTINGS_ROWS
+                .iter()
+                .map(|(page, name)| (*page, name.to_string())),
+        );
+    for (page, title) in wanted {
+        let item = all
+            .iter()
+            .find(|i| i.title == title && matches!(i.go, Go::Page(_)))
+            .unwrap_or_else(|| panic!("no palette entry \"{title}\""));
+        let mut opened = demo_app();
+        for message in messages(&opened, item.go) {
+            let _ = opened.update(message);
+        }
+        assert_eq!(
+            opened.settings.as_ref().map(|s| s.page),
+            Some(page),
+            "{title}"
+        );
+    }
+    // Typed in the palette, a moved setting opens its new page.
+    let mut app = demo_app();
+    let _ = app.update(Message::Shortcut(S::Palette));
+    let _ = app.update(Message::Palette(Msg::Query("faster replies".into())));
+    let _ = app.update(Message::Palette(Msg::Run(None)));
+    assert_eq!(app.settings.as_ref().map(|s| s.page), Some(PAGE_SPEED));
+}
+
+#[test]
+fn workers_have_an_explicit_auto_choice_and_minus_stops_at_one() {
+    let mut app = demo_app();
+    app.demo = false;
+    app.state.projects[0].repos[0].max_workers = 2;
+    let _ = app.update(Message::OpenSettings);
+    let workers = |app: &App| app.state.projects[0].repos[0].max_workers;
+    // The first repo's Auto button.
+    let _ = interact_sized(&mut app, TALL, |screen| {
+        screen
+            .click(crate::words::AUTO_WORKERS)
+            .expect("the Auto choice");
+    });
+    assert_eq!(workers(&app), 0);
+    let _ = app.update(Message::RepoWorkers(0, -1));
+    assert_eq!(workers(&app), 0, "minus does nothing at Auto");
+    let _ = app.update(Message::RepoWorkers(0, 1));
+    assert_eq!(workers(&app), 1);
+    let _ = app.update(Message::RepoWorkers(0, -1));
+    assert_eq!(workers(&app), 1, "minus stops at 1");
+}
+
+#[test]
+fn board_zoom_has_minus_and_plus_in_settings() {
+    let mut app = demo_app();
+    app.state.board_zoom = 1.0;
+    let _ = app.update(Message::BoardZoom(1));
+    assert_eq!(app.state.board_zoom, 1.1);
+    let _ = app.update(Message::BoardZoom(-1));
+    let _ = app.update(Message::BoardZoom(-1));
+    assert_eq!(app.state.board_zoom, 0.9);
+    // The + right of "90%" on the App page.
+    let _ = app.update(Message::OpenSettings);
+    let _ = app.update(Message::SettingsPage(crate::ui::PAGE_APP));
+    let _ = interact_sized(&mut app, TALL, |screen| {
+        let value = screen.find("90%").expect("the board zoom").bounds();
+        let plus = screen.find(|c: Candidate<'_>| {
+            let b = c.bounds();
+            let icon = matches!(c, Candidate::Container { .. })
+                && (b.width - 32.0).abs() < 0.5
+                && (b.height - 32.0).abs() < 0.5
+                && b.x > value.x + value.width
+                && (b.center_y() - value.center_y()).abs() < 2.0;
+            icon.then_some(b)
+        });
+        screen.point_at(plus.expect("the + button").center());
+        let _ = screen.simulate(iced_test::simulator::click());
+    });
+    assert_eq!(app.state.board_zoom, 1.0);
 }

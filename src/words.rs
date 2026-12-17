@@ -6,7 +6,7 @@
 //! - A model reads like its product name: "Sonnet 5.5" on a chip,
 //!   "Claude Sonnet 5.5" in full.
 
-use crate::model::{ModelSpec, Provider};
+use crate::model::{Kind, ModelSpec, Provider};
 
 /// What each short Claude name runs today. The CLI moves them to newer
 /// models by itself, so update this list when it does.
@@ -194,6 +194,28 @@ pub fn more(count: usize) -> String {
 
 /// The same link once the whole list shows.
 pub const FEWER: &str = "Show less";
+
+/// Where a setting applies to every project, not only the open one.
+pub const ALL_PROJECTS: &str = "All projects";
+
+/// A repo's worker limit when its team lead decides.
+pub const AUTO_WORKERS: &str = "Auto (team lead decides)";
+
+/// The kind of a new board column, as the "Add a column" buttons say it.
+pub fn column_kind(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Working => "Working",
+        Kind::InReview => "Being checked",
+        Kind::NeedsYou => "Needs you",
+        Kind::Ready => "Finished",
+        Kind::Shipped => "Shipped",
+    }
+}
+
+/// A repo's worker limit: "1 worker", "3 workers".
+pub fn workers(count: usize) -> String {
+    format!("{count} {}", if count == 1 { "worker" } else { "workers" })
+}
 
 /// Words that are only for the app and its agents. None may reach the
 /// screen: the tests look for them.
