@@ -198,11 +198,16 @@ impl Watch {
     /// Until then the strip asks for about 60 frames a second by itself,
     /// without rebuilding the board (#366).
     pub fn glow_ends(&self, place: usize) -> Option<Instant> {
+        let (built, strip) = self.built.as_ref()?;
+        if *built != place {
+            return None;
+        }
+        // Merged cards still count towards Done today but have no chip.
         let now = Instant::now();
-        self.cards
+        strip
+            .chips
             .iter()
-            .filter(|((at_place, _), _)| *at_place == place)
-            .filter_map(|(_, (_, at))| (*at).map(|at| at + PULSE))
+            .filter_map(|chip| self.lit((place, chip.card)).map(|at| at + PULSE))
             .filter(|end| *end > now)
             .max()
     }
@@ -213,15 +218,17 @@ impl Watch {
     }
 }
 
-/// How strongly a chip that began to light up `lit` is lit at this moment:
-/// up from 0 to 1 and back, once. Read when the chip is drawn.
-fn glow(lit: Option<Instant>) -> f32 {
+/// A recent change gets a steady highlight with reduced motion. The
+/// ordinary tick clears it without scheduling any animation frames.
+fn glow(lit: Option<Instant>, live: bool) -> f32 {
     let Some(at) = lit else {
         return 0.0;
     };
     let part = at.elapsed().as_secs_f32() / PULSE.as_secs_f32();
     if part >= 1.0 {
         0.0
+    } else if !live {
+        1.0
     } else {
         (part * std::f32::consts::PI).sin()
     }
@@ -242,7 +249,7 @@ fn counter<'a>(many: usize, label: &'a str, color: Color) -> El<'a> {
     .into()
 }
 
-fn chip(chip: &Chip, lit: Option<Instant>) -> El<'_> {
+fn chip(chip: &Chip, lit: Option<Instant>, live: bool) -> El<'_> {
     let color = chip.group.color();
     let id = chip.card;
     let look = button(text(chip.name.as_str()).size(11).font(bold()).color(TEXT))
@@ -251,7 +258,7 @@ fn chip(chip: &Chip, lit: Option<Instant>) -> El<'_> {
         .style(move |_, status| {
             // Only colours and the border change, so the glow is worked
             // out when the chip is drawn, not when the board is built.
-            let glow = glow(lit);
+            let glow = glow(lit, live);
             let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let fill = 0.18 + 0.6 * glow + if hover { 0.12 } else { 0.0 };
             button::Style {
@@ -287,8 +294,7 @@ pub fn view(app: &App) -> El<'_> {
     container(all).width(Fill).padding([8, 14]).into()
 }
 
-/// `live` is false when motion is reduced or the window is hidden: then no
-/// chip lights up.
+/// Only animated chips need their own frames.
 fn draw<'a>(watch: &'a Watch, place: usize, strip: &'a Strip, live: bool) -> El<'a> {
     let counters = Row::new()
         .push(counter(strip.done_today, "Done today", GREEN))
@@ -304,7 +310,7 @@ fn draw<'a>(watch: &'a Watch, place: usize, strip: &'a Strip, live: bool) -> El<
             strip
                 .chips
                 .iter()
-                .map(|one| chip(one, watch.lit((place, one.card)).filter(|_| live))),
+                .map(|one| chip(one, watch.lit((place, one.card)), live)),
         )
         .spacing(5)
         .wrap()
@@ -467,12 +473,24 @@ mod tests {
         assert!(at.is_some() && watch.glow_ends(0).is_some());
         assert!(watch.glow_ends(1).is_none());
         // Lit at once, dark again when its pulse is over.
-        assert_eq!(glow(None), 0.0);
-        assert!(glow(Some(Instant::now() - PULSE / 2)) > 0.9);
-        assert_eq!(glow(Some(Instant::now() - PULSE)), 0.0);
+        assert_eq!(glow(None, true), 0.0);
+        assert!(glow(Some(Instant::now() - PULSE / 2), true) > 0.9);
+        assert_eq!(glow(Some(Instant::now() - PULSE), true), 0.0);
         // The same state again keeps the time of the change.
         watch.look(&projects, Some(0));
         assert_eq!(watch.cards[&key].1, at);
+        projects[0].cards[0].merged = true;
+        watch.look(&projects, Some(0));
+        assert!(watch.glow_ends(0).is_none());
+    }
+
+    #[test]
+    fn reduced_motion_highlights_a_change_without_pulsing() {
+        let now = Instant::now();
+        assert_eq!(glow(None, false), 0.0);
+        assert_eq!(glow(Some(now), false), 1.0);
+        assert_eq!(glow(Some(now - PULSE / 2), false), 1.0);
+        assert_eq!(glow(Some(now - PULSE), false), 0.0);
     }
 
     #[test]

@@ -52,18 +52,17 @@ pub fn glide<'a>(
     content: impl Into<Element<'a, Message>>,
     until: Option<Instant>,
 ) -> Element<'a, Message> {
+    // Keep the strip's scrollable in the same tree when a glow starts
+    // or ends, so the user stays on the same row of chips.
     let content = content.into();
-    match until {
-        Some(until) => iced::widget::stack![
-            content,
-            Element::new(Ticker {
-                every: GLIDE,
-                until: Some(until)
-            })
-        ]
-        .into(),
-        None => content,
+    let mut layers = iced::widget::stack![content];
+    if let Some(until) = until {
+        layers = layers.push(Element::new(Ticker {
+            every: GLIDE,
+            until: Some(until),
+        }));
     }
+    layers.into()
 }
 
 /// A canvas receives events even when scrolled out of view. Only a widget's
