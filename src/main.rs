@@ -1168,6 +1168,14 @@ pub enum Message {
     MovePick(Option<u64>),
     /// Move the talk from this chat entry to the thread of this card.
     MoveTalk(u64, u64),
+    /// New words in the "Move to card..." search box.
+    MoveSearch(String),
+    /// Up (-1) or Down (1) in the "Move to card..." picker.
+    MoveStep(i32),
+    /// The mouse is on this result of the picker.
+    MoveHover(usize),
+    /// Enter in the picker: move the message to the picked card.
+    MoveChoose,
     Input(String),
     Send,
     /// Hold the typed message as a card until the agent is free.
@@ -1304,7 +1312,7 @@ pub struct App {
     /// its messages came out and their selectable words.
     pub chat_rows: ui::chat::View,
     /// The chat entry the user is choosing a card for ("Move to card...").
-    pub moving: Option<u64>,
+    pub moving: Option<ui::threads::Picker>,
     /// The thread the orchestrator chat shows.
     pub thread: model::Thread,
     /// The key of the project `thread` belongs to: card ids are per project.
@@ -1858,6 +1866,25 @@ impl App {
             args.nth(1)
         };
         let mut start = Task::none();
+        // `--move-to [words]` opens "Move to card..." on the user's last
+        // message in General, with the words typed in its search box.
+        if demo && std::env::args().any(|arg| arg == "--move-to") {
+            let last =
+                app.project()
+                    .and_then(|p| p.chief())
+                    .and_then(|chief| {
+                        chief.transcript.iter().rev().find(|e| {
+                            e.who == model::Who::User && e.thread == model::Thread::General
+                        })
+                    })
+                    .map(|e| e.id);
+            if let Some(entry) = last {
+                start = app.update(Message::MovePick(Some(entry)));
+                let words = argument("--move-to").filter(|w| !w.starts_with("--"));
+                let words = words.unwrap_or_default();
+                let _ = app.update(Message::MoveSearch(words));
+            }
+        }
         if demo && let Some(words) = argument("--palette") {
             start = app.update(Message::Shortcut(shortcuts::Shortcut::Palette));
             let _ = app.update(Message::Palette(palette::Msg::Query(words)));
@@ -2094,6 +2121,8 @@ impl App {
         };
         let palette = if self.palette.open {
             palette::keys()
+        } else if self.moving.is_some() {
+            ui::threads::keys()
         } else {
             Subscription::none()
         };
@@ -3412,6 +3441,14 @@ impl App {
         here
     }
 
+    /// The cards the "Move to card..." picker shows now, best match first.
+    fn move_choices(&self) -> Vec<&model::Card> {
+        match (self.project(), &self.moving) {
+            (Some(project), Some(pick)) => ui::threads::choices(project, &pick.query),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn open_thread(&self) -> model::Thread {
         match self.project() {
             Some(p) if p.key == self.thread_project => p.home(self.thread),
@@ -3516,6 +3553,11 @@ impl App {
                     | Message::Escape
                     | Message::Shortcut(_)
                     | Message::Palette(_)
+                    // "Move to card..." opens and searches; moving stays off.
+                    | Message::MovePick(_)
+                    | Message::MoveSearch(_)
+                    | Message::MoveStep(_)
+                    | Message::MoveHover(_)
                     | Message::Help
                     | Message::Tab(_)
             )
@@ -4287,6 +4329,8 @@ impl App {
                     }
                     self.remove_ask = None;
                     self.cancel_ask = None;
+                } else if self.moving.is_some() {
+                    self.moving = None;
                 } else if self.settings.is_some() {
                     self.settings = None;
                 } else if self.page == Page::Plan && self.plan_view.selected.is_some() {
@@ -4982,8 +5026,42 @@ impl App {
                 focus::composer()
             }
             Message::MovePick(entry) => {
-                self.moving = entry;
+                self.moving = entry.map(ui::threads::Picker::new);
+                if self.moving.is_some() {
+                    return iced::widget::operation::focus(ui::threads::PICK_ID);
+                }
                 Task::none()
+            }
+            Message::MoveSearch(query) => {
+                if let Some(pick) = &mut self.moving {
+                    pick.search(query);
+                }
+                Task::none()
+            }
+            Message::MoveStep(by) => {
+                let count = self.move_choices().len();
+                if let Some(pick) = &mut self.moving {
+                    pick.step(by, count);
+                }
+                Task::none()
+            }
+            Message::MoveHover(at) => {
+                let count = self.move_choices().len();
+                if let Some(pick) = &mut self.moving {
+                    pick.hover(at, count);
+                }
+                Task::none()
+            }
+            Message::MoveChoose => {
+                let found = self.move_choices();
+                let chosen = self.moving.as_ref().and_then(|pick| {
+                    let card = pick.chosen(&found)?;
+                    Some(Message::MoveTalk(pick.entry, card.id))
+                });
+                match chosen {
+                    Some(step) => self.update(step),
+                    None => Task::none(),
+                }
             }
             Message::MoveTalk(entry, card) => {
                 self.moving = None;

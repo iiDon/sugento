@@ -174,6 +174,23 @@ pub const QUOTE_HELP: &str =
 pub const YOU: &str = "You";
 pub const APP_NAME: &str = "Sugento";
 pub const MOVE_TO_CARD: &str = "Move to card…";
+
+/// The "Move to card…" picker: its title, search box, empty list and keys.
+pub const MOVE_TITLE: &str = "Move this message to a card";
+pub const MOVE_SEARCH: &str = "Find an open card by name or number";
+pub const MOVE_NONE: &str = "No open card matches. Try fewer letters.";
+pub const MOVE_KEYS_PICK: &str = "to pick";
+pub const MOVE_KEYS_MOVE: &str = "to move";
+pub const MOVE_KEYS_CANCEL: &str = "to cancel";
+pub const CANCEL: &str = "Cancel";
+
+/// How many open cards the "Move to card…" picker found.
+pub fn open_cards(count: usize) -> String {
+    match count {
+        1 => "1 open card".to_owned(),
+        n => format!("{n} open cards"),
+    }
+}
 pub const SHOW_MORE: &str = "Show more";
 pub const COPY: &str = "Copy";
 

@@ -1987,12 +1987,162 @@ fn move_to_card_by_hand_asks_then_moves() {
     let (first, _) = two_talks(&mut app);
     let card = app.state.projects[0].cards[0].id;
     let _ = app.update(Message::MovePick(Some(first)));
-    assert_eq!(app.moving, Some(first));
+    assert_eq!(app.moving.as_ref().map(|m| m.entry), Some(first));
     let _ = app.update(Message::MoveTalk(first, card));
     assert_eq!(app.moving, None);
     let chief = app.state.projects[0].chief().unwrap();
     assert_eq!(chief.transcript[0].thread, model::Thread::Card(card));
     assert_eq!(chief.transcript.last().unwrap().moved_to, Some(card));
+}
+
+/// Gives the first project more open cards than the picker shows at once.
+fn many_cards(app: &mut App, count: usize) {
+    let project = &mut app.state.projects[0];
+    let base = project.cards[0].clone();
+    let mut next = project.cards.iter().map(|c| c.id).max().unwrap_or(0);
+    for at in 0..count {
+        next += 1;
+        let mut card = base.clone();
+        card.id = next;
+        card.title = format!("Extra task {at}");
+        card.issue = None;
+        card.pr = None;
+        card.merged = false;
+        card.marks = Default::default();
+        project.cards.push(card);
+    }
+}
+
+fn open_titles(app: &App) -> Vec<String> {
+    let mut titles: Vec<String> = app.state.projects[0]
+        .cards
+        .iter()
+        .filter(|c| !c.is_over())
+        .map(|c| c.title.clone())
+        .collect();
+    titles.sort();
+    titles
+}
+
+fn picker_titles(app: &App) -> Vec<String> {
+    let query = &app.moving.as_ref().unwrap().query;
+    crate::ui::threads::choices(&app.state.projects[0], query)
+        .iter()
+        .map(|c| c.title.clone())
+        .collect()
+}
+
+#[test]
+fn move_picker_lists_every_open_card_not_only_eight() {
+    let mut app = chief_app();
+    many_cards(&mut app, 12);
+    let (first, _) = two_talks(&mut app);
+    let _ = app.update(Message::MovePick(Some(first)));
+    let mut shown = picker_titles(&app);
+    assert!(shown.len() > crate::palette::ROWS);
+    shown.sort();
+    assert_eq!(shown, open_titles(&app));
+    // Down past the screenful reaches the last card, and wraps to the first.
+    let count = shown.len();
+    for _ in 1..count {
+        let _ = app.update(Message::MoveStep(1));
+    }
+    assert_eq!(app.moving.as_ref().unwrap().picked, count - 1);
+    let _ = app.update(Message::MoveStep(1));
+    assert_eq!(app.moving.as_ref().unwrap().picked, 0);
+    let _ = app.update(Message::MoveStep(-1));
+    assert_eq!(app.moving.as_ref().unwrap().picked, count - 1);
+}
+
+#[test]
+fn move_picker_filters_by_title_and_by_number() {
+    let mut app = chief_app();
+    many_cards(&mut app, 12);
+    let (first, _) = two_talks(&mut app);
+    let _ = app.update(Message::MovePick(Some(first)));
+    let _ = app.update(Message::MoveSearch("extra task 11".into()));
+    assert_eq!(picker_titles(&app)[0], "Extra task 11");
+    // Scattered letters still find it; nothing else matches all of them.
+    let _ = app.update(Message::MoveSearch("xtrtsk11".into()));
+    assert_eq!(picker_titles(&app), ["Extra task 11"]);
+    let _ = app.update(Message::MoveSearch("qqqzzz".into()));
+    assert!(picker_titles(&app).is_empty());
+    // An issue number, with or without '#'.
+    let project = &mut app.state.projects[0];
+    let card = project.cards.iter_mut().find(|c| !c.is_over()).unwrap();
+    card.issue = Some(4242);
+    let title = card.title.clone();
+    let _ = app.update(Message::MoveSearch("#4242".into()));
+    assert_eq!(picker_titles(&app)[0], title);
+    // Enter with no match moves nothing and keeps the picker open.
+    let _ = app.update(Message::MoveSearch("qqqzzz".into()));
+    let _ = app.update(Message::MoveChoose);
+    assert!(app.moving.is_some());
+}
+
+#[test]
+fn move_picker_enter_moves_the_message_to_the_picked_card() {
+    let mut app = chief_app();
+    many_cards(&mut app, 12);
+    let (first, _) = two_talks(&mut app);
+    let _ = app.update(Message::MovePick(Some(first)));
+    let _ = app.update(Message::MoveSearch("extra task".into()));
+    // Down twice from the best match, then Enter.
+    let _ = app.update(Message::MoveStep(1));
+    let _ = app.update(Message::MoveStep(1));
+    let want = picker_titles(&app)[2].clone();
+    let _ = app.update(Message::MoveChoose);
+    assert_eq!(app.moving, None);
+    let project = &app.state.projects[0];
+    let card = project.cards.iter().find(|c| c.title == want).unwrap().id;
+    let chief = project.chief().unwrap();
+    assert_eq!(chief.transcript[0].thread, model::Thread::Card(card));
+    assert_eq!(chief.transcript[1].thread, model::Thread::Card(card));
+    assert_eq!(chief.transcript.last().unwrap().moved_to, Some(card));
+}
+
+#[test]
+fn move_picker_escape_cancels_and_moves_nothing() {
+    let mut app = chief_app();
+    let (first, _) = two_talks(&mut app);
+    let _ = app.update(Message::MovePick(Some(first)));
+    let _ = app.update(Message::MoveSearch("gift".into()));
+    let _ = app.update(Message::Escape);
+    assert_eq!(app.moving, None);
+    let chief = app.state.projects[0].chief().unwrap();
+    assert!(
+        chief
+            .transcript
+            .iter()
+            .all(|e| e.thread == model::Thread::General && e.moved_to.is_none())
+    );
+    // The Cancel button does the same.
+    let _ = app.update(Message::MovePick(Some(first)));
+    let _ = app.update(Message::MovePick(None));
+    assert_eq!(app.moving, None);
+}
+
+#[test]
+fn move_picker_never_offers_archived_or_finished_cards() {
+    let mut app = chief_app();
+    many_cards(&mut app, 3);
+    let project = &mut app.state.projects[0];
+    let archived = project.cards.len() - 1;
+    let card = &mut project.cards[archived];
+    card.merged = true;
+    card.marks.archived = true;
+    let archived = card.title.clone();
+    let ended = project.cards.len() - 2;
+    project.cards[ended].merged = true;
+    let ended = project.cards[ended].title.clone();
+    let (first, _) = two_talks(&mut app);
+    let _ = app.update(Message::MovePick(Some(first)));
+    let shown = picker_titles(&app);
+    assert!(!shown.contains(&archived));
+    assert!(!shown.contains(&ended));
+    // Not even when searched for by name.
+    let _ = app.update(Message::MoveSearch(archived.clone()));
+    assert!(!picker_titles(&app).contains(&archived));
 }
 
 /// An app whose orchestrator is in a turn that is about a card's thread.

@@ -1,17 +1,21 @@
 //! The thread list of the orchestrator chat (issue #142): General first, then
 //! the card threads, the ones that need the user before the rest.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::focus::button;
-use iced::Center;
-use iced::widget::{Row, container, row, text};
+use iced::widget::text::Wrapping;
+use iced::widget::{Column, Row, column, container, mouse_area, row, space, text, text_input};
+use iced::{Center, Fill};
 
 use super::{El, dot, status_color};
 use crate::model::{Agent, Card, Project, Thread};
-use crate::status;
-use crate::style::{MUTED, ORANGE, TEXT, alpha, bold, nav, panel, radius, sp, text_size};
-use crate::{App, Message, words};
+use crate::style::{
+    CARD, LINE, MUTED, ORANGE, TEXT, alpha, bold, column_color, input, nav, panel, radius, sp,
+    text_size,
+};
+use crate::{App, Message, palette, status, words};
 
 /// One line of the list.
 #[derive(Debug, PartialEq)]
@@ -162,35 +166,204 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
         .spacing(sp::S6)
         .push(list.wrap());
     // "Move to card...": pick where the message goes.
-    if let Some(entry) = app.moving {
-        let mut pick = Row::new().spacing(sp::S6).align_y(Center).push(
-            text(words::THREAD_MOVE)
-                .size(text_size::CAPTION)
-                .color(MUTED),
-        );
-        for card in project.cards.iter().filter(|c| !c.is_over()).take(8) {
-            pick = pick.push(
-                button(
-                    text(super::cut_title(&card.title, 24).into_owned()).size(text_size::CAPTION),
-                )
-                .padding(sp::BUTTON_SM)
-                .style(nav(false))
-                .on_press(Message::MoveTalk(entry, card.id)),
-            );
-        }
-        pick = pick.push(
-            button(
-                text(words::THREAD_CANCEL)
-                    .size(text_size::CAPTION)
-                    .color(MUTED),
-            )
-            .padding(sp::BUTTON_SM)
-            .style(nav(false))
-            .on_press(Message::MovePick(None)),
-        );
-        all = all.push(pick.wrap());
+    if let Some(pick) = &app.moving {
+        all = all.push(picker(project, pick));
     }
     container(all).padding([sp::S8, sp::S14]).into()
+}
+
+/// The id of the picker's search box, to put the cursor in it.
+pub const PICK_ID: &str = "move-to-card";
+
+/// The "Move to card..." picker (#499): which message moves, and the search
+/// over every open card.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Picker {
+    /// The chat entry that moves.
+    pub entry: u64,
+    pub query: String,
+    /// The picked result, as a place in [`choices`].
+    pub picked: usize,
+    /// The first result on screen.
+    top: usize,
+}
+
+impl Picker {
+    pub fn new(entry: u64) -> Self {
+        Self {
+            entry,
+            ..Self::default()
+        }
+    }
+
+    /// New words in the search box: the best match is picked again.
+    pub fn search(&mut self, query: String) {
+        self.query = query;
+        self.picked = 0;
+        self.top = 0;
+    }
+
+    /// Up (-1) or Down (1) among `count` results. The ends wrap around, as
+    /// in the command palette.
+    pub fn step(&mut self, by: i32, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let at = self.picked.min(count - 1) as i64 + i64::from(by);
+        self.picked = at.rem_euclid(count as i64) as usize;
+        if self.picked < self.top {
+            self.top = self.picked;
+        } else if self.picked >= self.top + palette::ROWS {
+            self.top = self.picked + 1 - palette::ROWS;
+        }
+    }
+
+    /// The mouse is on this result.
+    pub fn hover(&mut self, at: usize, count: usize) {
+        if at < count {
+            self.picked = at;
+        }
+    }
+
+    /// The picked card among these results, if there is one.
+    pub fn chosen<'a>(&self, found: &[&'a Card]) -> Option<&'a Card> {
+        let last = found.len().checked_sub(1)?;
+        found.get(self.picked.min(last)).copied()
+    }
+}
+
+/// Every card a message can move to, best match for `query` first; with no
+/// words, in the board's order. Only open cards: one that is over (merged,
+/// ended, or archived, which needs it to be over) has no thread to move to.
+/// The title is matched as in the command palette, and so is a number
+/// typed with or without `#`.
+pub fn choices<'a>(project: &'a Project, query: &str) -> Vec<&'a Card> {
+    let mut found: Vec<(Reverse<i32>, usize, &Card)> = project
+        .cards
+        .iter()
+        .filter(|card| !card.is_over() && !card.is_archived())
+        .enumerate()
+        .filter_map(|(at, card)| {
+            let title = palette::score(query, &card.title);
+            let number = palette::number_score(query, number(card));
+            let best = match (title, number) {
+                (Some(a), Some(b)) => a.max(b),
+                (a, b) => a.or(b)?,
+            };
+            Some((Reverse(best), at, card))
+        })
+        .collect();
+    found.sort_by_key(|&(score, at, _)| (score, at));
+    found.into_iter().map(|(_, _, card)| card).collect()
+}
+
+/// The card's issue number, or its pull request's.
+fn number(card: &Card) -> Option<u64> {
+    card.issue.or(card.pr.as_ref().map(|pr| pr.number))
+}
+
+/// The search box over the open cards, the matches with their column's
+/// colour, and the keys. A click on a card moves the message there.
+fn picker<'a>(project: &'a Project, pick: &'a Picker) -> El<'a> {
+    let field = text_input(words::MOVE_SEARCH, &pick.query)
+        .id(PICK_ID)
+        .on_input(Message::MoveSearch)
+        .on_submit(Message::MoveChoose)
+        .size(text_size::BODY)
+        .padding(sp::FIELD)
+        .style(input);
+    let found = choices(project, &pick.query);
+    let picked = pick.picked.min(found.len().saturating_sub(1));
+    let mut list = Column::new().spacing(sp::S2);
+    for (at, card) in found.iter().enumerate().skip(pick.top).take(palette::ROWS) {
+        let tag = number(card).map(|n| format!("#{n}")).unwrap_or_default();
+        let body = row![
+            dot(column_color(card.kind)),
+            container(palette::title(&pick.query, &card.title))
+                .width(Fill)
+                .clip(true),
+            text(tag).size(text_size::CAPTION).color(MUTED),
+        ]
+        .spacing(sp::S10)
+        .align_y(Center);
+        list = list.push(
+            mouse_area(
+                button(body)
+                    .width(Fill)
+                    .padding(sp::BUTTON_SM)
+                    .style(nav(at == picked))
+                    .on_press(Message::MoveTalk(pick.entry, card.id)),
+            )
+            .on_enter(Message::MoveHover(at)),
+        );
+    }
+    if found.is_empty() {
+        list = list.push(
+            container(text(words::MOVE_NONE).size(text_size::BODY).color(MUTED))
+                .padding(sp::BUTTON_SM),
+        );
+    }
+    let foot = row![
+        palette::keycap("Up"),
+        palette::keycap("Down"),
+        hint(words::MOVE_KEYS_PICK),
+        space::horizontal().width(sp::S8),
+        palette::keycap("Enter"),
+        hint(words::MOVE_KEYS_MOVE),
+        space::horizontal().width(sp::S8),
+        palette::keycap("Esc"),
+        hint(words::MOVE_KEYS_CANCEL),
+    ]
+    .spacing(sp::S6)
+    .align_y(Center);
+    // The title, how many cards the search found, and a way out by mouse.
+    let head = row![
+        text(words::MOVE_TITLE)
+            .size(text_size::LABEL)
+            .font(bold())
+            .color(TEXT)
+            .wrapping(Wrapping::None),
+        space::horizontal(),
+        hint(words::open_cards(found.len())),
+        button(text(words::CANCEL).size(text_size::CAPTION).color(MUTED))
+            .padding(sp::CHIP)
+            .style(nav(false))
+            .on_press(Message::MovePick(None)),
+    ]
+    .spacing(sp::S8)
+    .align_y(Center);
+    let sheet = column![head, field, list, foot,].spacing(sp::S8);
+    container(sheet)
+        .width(Fill)
+        .padding(sp::S12)
+        .style(panel(CARD, LINE, radius::MD))
+        .into()
+}
+
+/// Small quiet words on one line: a key's meaning, the count.
+fn hint<'a>(words: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    text(words)
+        .size(text_size::CAPTION)
+        .color(MUTED)
+        .wrapping(Wrapping::None)
+}
+
+/// While the picker is open, Up and Down move through the cards. A box that
+/// takes those keys for itself (the message box) keeps them.
+pub fn keys() -> iced::Subscription<Message> {
+    use iced::keyboard::{Event, Key, key::Named};
+    iced::event::listen_with(|event, status, _| match event {
+        iced::Event::Keyboard(Event::KeyPressed {
+            key: Key::Named(named),
+            modifiers,
+            ..
+        }) if modifiers.is_empty() && status == iced::event::Status::Ignored => match named {
+            Named::ArrowUp => Some(Message::MoveStep(-1)),
+            Named::ArrowDown => Some(Message::MoveStep(1)),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 #[cfg(test)]
