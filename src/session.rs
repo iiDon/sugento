@@ -1,5 +1,7 @@
-//! A live Claude session: one process kept open for an agent, instead of a new
-//! start for every message (issue #111, PR 5).
+//! A live session: one process kept open for an agent, instead of a new
+//! start for every message (issue #111). Claude Code takes stream-json lines;
+//! Codex runs as `codex app-server` and takes JSON-RPC lines (`codex.rs`).
+//! Gemini has no such mode that was tried: it stays on the per-turn runner.
 //!
 //! Messages go in on standard input as stream-json lines; the output is read
 //! all the time by a task of its own and handed to the turn that waits for it.
@@ -27,9 +29,16 @@ use iced::futures::{Stream, StreamExt, stream};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Child;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
+use crate::model::Provider;
 use crate::runner::{self, LiveFiles, RunEvent, Tree, TurnRequest};
+
+mod codex;
+
+/// How long a new Codex process may take to open the chat. It took well under
+/// a second here; a slow start falls back to the per-turn runner.
+const OPEN_WAIT: Duration = Duration::from_secs(60);
 
 /// How long an Interrupt waits for the `result` of the cut turn. The real tool
 /// answers within a second; after this the process is closed.
@@ -66,6 +75,11 @@ struct Gate {
 }
 
 struct Shared {
+    /// The tool of the process: its lines are Claude's or Codex's.
+    provider: Provider,
+    /// The state of Codex's protocol (unused for Claude). Taken after `gate`
+    /// when both are needed, never before it.
+    codex: Mutex<codex::Codex>,
     /// The mark and the way in to standard input: one lock for both.
     gate: Mutex<Gate>,
     /// The process and all it starts. Only this session's: a turn's own tree
@@ -119,11 +133,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Live {
     /// A session for turns like `request`; no process is started yet.
     pub fn new(request: &TurnRequest) -> Live {
-        Live::with_print(runner::live_print(request))
+        Live::with_print(runner::live_print(request), request.provider)
     }
 
-    fn with_print(print: String) -> Live {
+    fn with_print(print: String, provider: Provider) -> Live {
         Live(Arc::new(Shared {
+            provider,
+            codex: Mutex::new(codex::Codex::default()),
             gate: Mutex::new(Gate {
                 halted: false,
                 writer: None,
@@ -269,13 +285,21 @@ impl Live {
         {
             return false;
         }
-        let number = self.0.interrupts.fetch_add(1, Ordering::SeqCst) + 1;
-        let line = serde_json::json!({
-            "type": "control_request",
-            "request_id": format!("sugento-interrupt-{number}"),
-            "request": {"subtype": "interrupt"},
-        })
-        .to_string();
+        let number = self.0.interrupts.load(Ordering::SeqCst) + 1;
+        let line = match self.0.provider {
+            // Codex has not said yet which turn runs: nothing to cut by name.
+            Provider::Codex => match lock(&self.0.codex).interrupt() {
+                Some(line) => line,
+                None => return false,
+            },
+            _ => serde_json::json!({
+                "type": "control_request",
+                "request_id": format!("sugento-interrupt-{number}"),
+                "request": {"subtype": "interrupt"},
+            })
+            .to_string(),
+        };
+        self.0.interrupts.store(number, Ordering::SeqCst);
         // Before the line goes: a quick answer must find the mark set.
         self.0.cut.store(true, Ordering::SeqCst);
         self.0.busy.store(false, Ordering::SeqCst);
@@ -342,21 +366,65 @@ impl Live {
                 };
             }
         }
-        let (mut command, files) = runner::live_command(request).await;
+        // Codex's settings go with the opening of the chat, on standard input.
+        let config = match self.0.provider {
+            Provider::Codex => Some(runner::codex_live_config(request).await?),
+            _ => None,
+        };
+        let (program, mut command, files) = match self.0.provider {
+            Provider::Codex => ("codex", runner::codex_live_command(request), None),
+            _ => {
+                let (command, files) = runner::live_command(request).await;
+                ("claude", command, Some(files))
+            }
+        };
         // Killed while this ran: the spawn then refuses.
         let child = self
             .0
             .tree
             .spawn(&mut command)
-            .map_err(|error| format!("Could not start `claude`: {error}"))?;
-        self.attach(child, Some(files))
+            .map_err(|error| format!("Could not start `{program}`: {error}"))?;
+        self.attach(child, files)?;
+        if let Some(config) = config {
+            self.open_chat(request, config).await?;
+        }
+        Ok(())
+    }
+
+    /// Codex: the start-up talk and the opening of the chat (the saved one
+    /// when the request has a session). A turn can be sent only after it.
+    async fn open_chat(&self, request: &TurnRequest, config: Value) -> Result<(), String> {
+        let rx = self.ask(|codex, tx| vec![codex.initialize(tx)]);
+        answer(rx).await?;
+        let rx = self.ask(|codex, tx| codex.open(request, config, tx));
+        let opened = answer(rx).await?;
+        let thread = codex::thread_of(&opened)
+            .ok_or_else(|| "`codex app-server` opened no chat".to_owned())?;
+        lock(&self.0.codex).thread = Some(thread);
+        Ok(())
+    }
+
+    /// Codex: queues the lines `make` gives, whose answer comes to the
+    /// receiver. `None` after a Stop or with no process.
+    fn ask(
+        &self,
+        make: impl FnOnce(&mut codex::Codex, Answer) -> Vec<String>,
+    ) -> Option<oneshot::Receiver<Result<Value, String>>> {
+        let (tx, rx) = oneshot::channel();
+        let gate = lock(&self.0.gate);
+        let writer = gate.writer.as_ref().filter(|_| !gate.halted)?;
+        let lines = make(&mut lock(&self.0.codex), tx);
+        lines
+            .into_iter()
+            .all(|line| writer.send(line).is_ok())
+            .then_some(rx)
     }
 
     /// Takes over a started process: its three pipes and its life.
     fn attach(&self, mut child: Child, files: Option<LiveFiles>) -> Result<(), String> {
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             let _ = child.start_kill();
-            return Err("`claude` gave no stream".to_owned());
+            return Err("the agent's tool gave no stream".to_owned());
         };
         let stderr = child.stderr.take().map(|mut stream| {
             tokio::spawn(async move {
@@ -434,8 +502,18 @@ impl Live {
                 None => return Err(Refused::Closed),
             }
         }
+        let line = match self.0.provider {
+            Provider::Codex => match lock(&self.0.codex).turn_start(prompt) {
+                Some(line) => line,
+                None => {
+                    self.unbind();
+                    return Err(Refused::Closed);
+                }
+            },
+            _ => user_line(prompt),
+        };
         self.0.busy.store(true, Ordering::SeqCst);
-        if writer.send(user_line(prompt)).is_err() {
+        if writer.send(line).is_err() {
             self.0.busy.store(false, Ordering::SeqCst);
             self.unbind();
             return Err(Refused::Closed);
@@ -470,6 +548,19 @@ impl Live {
                 )),
             }
         })
+    }
+}
+
+/// Who waits for Codex's answer to one request.
+type Answer = oneshot::Sender<Result<Value, String>>;
+
+/// Codex's answer to a request that `Live::ask` queued.
+async fn answer(rx: Option<oneshot::Receiver<Result<Value, String>>>) -> Result<Value, String> {
+    let rx = rx.ok_or_else(|| "stopped".to_owned())?;
+    match tokio::time::timeout(OPEN_WAIT, rx).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => Err("`codex app-server` ended".to_owned()),
+        Err(_) => Err("`codex app-server` did not answer".to_owned()),
     }
 }
 
@@ -691,17 +782,33 @@ async fn read(
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        runner::read_claude(&line, &value, &mut pending, &mut error);
-        // A cut turn: what it still says is dropped, up to its `result`.
+        let (working, end) = match shared.provider {
+            Provider::Codex => {
+                // Its lock is let go before the gate is taken.
+                let seen = lock(&shared.codex).read(&value, &mut pending, &mut error);
+                if let codex::Seen::Answer(answer) = &seen
+                    && let Some(writer) = lock(&shared.gate).writer.as_ref()
+                {
+                    let _ = writer.send(answer.clone());
+                }
+                (seen == codex::Seen::Working, seen == codex::Seen::TurnEnd)
+            }
+            _ => {
+                runner::read_claude(&line, &value, &mut pending, &mut error);
+                let working = matches!(value["type"].as_str(), Some("assistant" | "stream_event"));
+                (working, value["type"] == "result")
+            }
+        };
+        // A cut turn: what it still says is dropped, up to its end.
         if shared.cut.load(Ordering::SeqCst) {
             pending.clear();
-            if value["type"] == "result" {
+            if end {
                 error = None;
                 shared.cut.store(false, Ordering::SeqCst);
             }
             continue;
         }
-        if matches!(value["type"].as_str(), Some("assistant" | "stream_event")) {
+        if working {
             shared.busy.store(true, Ordering::SeqCst);
         }
         for event in pending.drain(..) {
@@ -710,11 +817,12 @@ async fn read(
             }
             let _ = out.send(Out::Event(event));
         }
-        if value["type"] == "result" {
+        if end {
             end_turn(&shared, &out, &mut error);
         }
     }
     shared.dead.store(true, Ordering::SeqCst);
+    lock(&shared.codex).ended();
     // The session is dead (nothing new starts on it), so this ends only
     // this process's own tree. The tool ended by itself: its children go
     // with it (#359).

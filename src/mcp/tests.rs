@@ -1162,6 +1162,29 @@ fn a_codex_turn_leaves_the_users_files_as_they_were() {
 }
 
 #[test]
+fn a_live_codex_chat_gets_the_same_server_and_token_as_the_profile() {
+    let folder = folder("codex-live");
+    let home = fake_home(&folder);
+    let (mut server, _listener) = Server::bind(folder.join("mcp")).unwrap();
+    server.use_codex_home(home.clone());
+    let pass = server.pass_codex(owner(1), Role::Chief).unwrap();
+    let attach = pass.attach();
+    let (key, value) = attach.codex_server().unwrap();
+    assert_eq!(key, format!("mcp_servers.{NAME}"));
+    let profile = std::fs::read_to_string(&attach.config).unwrap();
+    let url = value["url"].as_str().unwrap();
+    assert!(url.starts_with("http://127.0.0.1:"), "{url}");
+    assert!(profile.contains(&format!("url = \"{url}\"")));
+    let header = value["http_headers"]["Authorization"].as_str().unwrap();
+    assert!(profile.contains(header), "the same token");
+    assert_eq!(value["default_tools_approval_mode"], "approve");
+    // The file goes with the pass: nothing to read after it.
+    drop(pass);
+    assert!(attach.codex_server().is_none());
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn only_profiles_of_processes_that_are_gone_are_removed() {
     let folder = folder("codex-pids");
     let home = fake_home(&folder);

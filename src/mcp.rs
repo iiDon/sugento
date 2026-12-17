@@ -81,6 +81,25 @@ pub struct Attach {
     pub token: Secret,
 }
 
+impl Attach {
+    /// Sugento's server of a Codex pass, as `codex app-server` takes it: one
+    /// key of the chat's `config`, sent on standard input (`-p` is refused
+    /// there). The address is read from the pass's own profile file, so it is
+    /// the same server and token; the token is in no argument or variable.
+    pub fn codex_server(&self) -> Option<(String, Value)> {
+        let text = std::fs::read_to_string(&self.config).ok()?;
+        let url = text
+            .lines()
+            .find_map(|line| line.strip_prefix("url = \"")?.strip_suffix('"'))?;
+        let server = json!({
+            "url": url,
+            "http_headers": {"Authorization": format!("Bearer {}", self.token.0)},
+            "default_tools_approval_mode": "approve",
+        });
+        Some((format!("mcp_servers.{NAME}"), server))
+    }
+}
+
 /// The turn number of a token that is bound to no turn (between the turns of
 /// a live session). Real turns count from 1.
 pub const IDLE: u64 = 0;

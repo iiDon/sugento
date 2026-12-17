@@ -160,6 +160,13 @@ fn command_with(
         Provider::Codex => ("codex", codex_command(request)),
         Provider::Gemini => ("gemini", gemini_command(request)),
     };
+    prepare(&mut command, request);
+    (program, command)
+}
+
+/// What every started tool gets: its folder, the three pipes, no inherited
+/// session or token, and the build cache.
+fn prepare(command: &mut Command, request: &TurnRequest) {
     command
         .current_dir(&request.cwd)
         .stdin(Stdio::piped())
@@ -177,7 +184,6 @@ fn command_with(
     if request.provider != Provider::Codex || request.full_access {
         command.envs(build_cache::vars(&request.cwd));
     }
-    (program, command)
 }
 
 async fn start(request: &TurnRequest, tree: Tree) -> Result<Running, String> {
@@ -289,12 +295,69 @@ pub(crate) async fn live_command(request: &TurnRequest) -> (Command, LiveFiles) 
     (command, files)
 }
 
+/// The command of a live Codex session: `codex app-server`, which keeps one
+/// chat open and takes one turn per request on standard input (JSON-RPC
+/// lines). Its settings are not given here: `-p` is refused there and `-c`
+/// is not applied to the chat. They go in the chat's `config`
+/// (`codex_live_config`).
+pub(crate) fn codex_live_command(request: &TurnRequest) -> Command {
+    let mut command = Command::new("codex");
+    command.arg("app-server");
+    prepare(&mut command, request);
+    command
+}
+
+/// The settings of a live Codex chat, as the `codex exec` turn has them:
+/// effort, network in the sandbox, and with Sugento's server: no plugins,
+/// the user's servers switched off, and ours. Dotted keys, as `-c` takes them
+/// (checked with codex-cli 0.178).
+pub(crate) async fn codex_live_config(request: &TurnRequest) -> Result<Value, String> {
+    let mut config = serde_json::Map::new();
+    if !request.effort.is_empty() {
+        config.insert(
+            "model_reasoning_effort".to_owned(),
+            request.effort.clone().into(),
+        );
+    }
+    if !request.full_access {
+        config.insert(
+            "sandbox_workspace_write.network_access".to_owned(),
+            true.into(),
+        );
+    }
+    if let Some(attach) = &request.mcp {
+        config.insert("features.plugins".to_owned(), false.into());
+        let servers = codex_servers(&request.cwd).await?;
+        // Only names `switched_off` accepts: the same rule as for a turn.
+        let flags = switched_off(&servers)?;
+        for setting in flags.iter().filter(|flag| *flag != "-c") {
+            let key = setting.strip_suffix("=false").unwrap_or(setting);
+            config.insert(key.to_owned(), false.into());
+        }
+        let (key, server) = attach
+            .codex_server()
+            .ok_or_else(|| "Could not read Sugento's Codex settings.".to_owned())?;
+        config.insert(key, server);
+    }
+    Ok(Value::Object(config))
+}
+
+/// Codex's sandbox for a turn: none with full access, else the folder.
+pub(crate) fn codex_sandbox(request: &TurnRequest) -> &'static str {
+    if request.full_access {
+        "danger-full-access"
+    } else {
+        "workspace-write"
+    }
+}
+
 /// What is fixed when a live process starts. A turn whose request has another
 /// one cannot use that process.
 pub(crate) fn live_print(request: &TurnRequest) -> String {
     format!(
         "{:?}",
         (
+            request.provider,
             &request.model,
             &request.effort,
             &request.cwd,
@@ -875,7 +938,7 @@ fn codex_command_text(command: &str) -> &str {
 }
 
 /// A short, human line for a tool call, shown on the board card.
-fn describe_tool(name: &str, input: &Value) -> String {
+pub(crate) fn describe_tool(name: &str, input: &Value) -> String {
     let file = input["file_path"]
         .as_str()
         .or_else(|| input["path"].as_str())
@@ -901,7 +964,7 @@ fn describe_tool(name: &str, input: &Value) -> String {
     }
 }
 
-fn short(text: &str, max: usize) -> String {
+pub(crate) fn short(text: &str, max: usize) -> String {
     let line = text.lines().next().unwrap_or_default();
     if line.chars().count() <= max {
         line.to_owned()

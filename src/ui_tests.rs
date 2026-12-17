@@ -4543,7 +4543,7 @@ fn the_live_session_switch_is_on_by_default_and_turns_off_in_settings() {
     assert_eq!(page, 3);
     let mut help = false;
     interact(&mut app, |screen| {
-        help = screen.find("Live Claude session").is_ok()
+        help = screen.find("Live session").is_ok()
             && screen
                 .find(|c: Candidate<'_>| match c {
                     Candidate::Text { content, .. } => {
@@ -4565,7 +4565,7 @@ fn the_live_session_switch_is_on_by_default_and_turns_off_in_settings() {
     };
     shot(&mut app, "live-on");
     interact(&mut app, |screen| {
-        let label = screen.find("Live Claude session").unwrap().bounds();
+        let label = screen.find("Live session").unwrap().bounds();
         let (right, y) = (label.x + label.width, label.center_y());
         let found = screen.find(|c: Candidate<'_>| {
             let b = c.bounds();

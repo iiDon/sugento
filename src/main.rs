@@ -1315,7 +1315,7 @@ pub struct App {
     demo_step: u64,
     /// The turn each busy agent is running.
     turns: HashMap<(usize, AgentId), Turn>,
-    /// The open Claude process of an agent, when live sessions are on.
+    /// The open Claude or Codex process of an agent, when live sessions are on.
     lives: HashMap<(usize, AgentId), session::Live>,
     /// Turns in a row, by agent, whose live session started without Sugento's
     /// tools.
@@ -6324,7 +6324,7 @@ impl App {
             // Whether this turn has Sugento's tools, with a pass of its own or
             // the live process's.
             let tools = pass.is_some();
-            // A live session only when switched on, for Claude, and when this
+            // A live session only when switched on, for Claude or Codex, and when this
             // turn can use the open process; otherwise the usual per-turn
             // runner, which is also the fallback for any error. Nothing is
             // opened for an agent that may not start now.
@@ -6339,7 +6339,7 @@ impl App {
                 );
             }
             let wants_live = project.live_session
-                && request.provider == Provider::Claude
+                && matches!(request.provider, Provider::Claude | Provider::Codex)
                 && allowed
                 && !self.live_off.contains(&(pi, id));
             if !wants_live
@@ -12820,8 +12820,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn codex_and_gemini_agents_never_get_a_live_session() {
-        for spec in ["codex:gpt-5", "gemini:gemini-2.5-pro"] {
+    fn gemini_agents_never_get_a_live_session() {
+        for spec in ["gemini:gemini-2.5-pro"] {
             let (mut app, id) = resumed_worker();
             finish_with(&mut app, id, &[]);
             app.state.projects[0].live_session = true;
@@ -12831,6 +12831,25 @@ pub(crate) mod tests {
             assert!(app.turns.contains_key(&(0, id)), "{spec}");
             assert!(!app.turns[&(0, id)].live, "{spec}");
             assert!(app.lives.is_empty(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn codex_agents_get_a_live_session_unless_it_is_off() {
+        for on in [true, false] {
+            let (mut app, id) = resumed_worker();
+            finish_with(&mut app, id, &[]);
+            app.state.projects[0].live_session = on;
+            app.state.projects[0].agent_mut(id).unwrap().spec =
+                ModelSpec::parse("codex:gpt-5").unwrap();
+            app.state.projects[0].deliver(id, "user", "next");
+            let _ = app.after_change(0);
+            assert!(app.turns.contains_key(&(0, id)));
+            assert_eq!(app.turns[&(0, id)].live, on);
+            assert_eq!(app.lives.len(), usize::from(on));
+            // Closing the app ends it like a Claude process.
+            app.halt_all();
+            assert!(app.lives.is_empty());
         }
     }
 
