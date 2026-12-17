@@ -155,6 +155,27 @@ curl -X POST "$API/gift-cards/redeem" \
     );
 }
 
+/// A reply with every kind of message text, for screenshots: lists, italics,
+/// a quote, a table and links.
+pub fn rich_text(agent: &mut Agent) {
+    agent.push(Who::User, "What is left before the release?");
+    agent.push(
+        Who::Agent,
+        "Two are *almost* done, one is **blocked**, ***all*** need a look:\n\
+         1. Merge the [web pull request](https://github.com/example/shop/pull/112)\n\
+         \x20  - check the *gift card* page\n\
+         2. Redeem a card in the mobile app\n\
+         - Mail [the team](mailto:team@example.com), notes: https://example.com/notes\n\n\
+         > Ship it on Friday, not before. *Support is out until then.*\n\n\
+         | Task | Owner | State |\n\
+         |------|:-----:|------:|\n\
+         | Web pull request | Web | **Ready** |\n\
+         | Mobile redeem | Mobile | *Testing* |\n\n\
+         1. مراجعة طلب الدمج\n\
+         2. اختبار بطاقة الهدية",
+    );
+}
+
 /// A turn in the middle of its work, for screenshots of the live rows.
 pub fn live_turn(agent: &mut Agent) {
     agent.busy = true;

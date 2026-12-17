@@ -1959,6 +1959,15 @@ impl App {
         {
             demo::code_blocks(agent);
         }
+        // `--text` shows a reply with lists, italics, a quote, a table and links.
+        if demo
+            && std::env::args().any(|arg| arg == "--text")
+            && let Some(chief) = app.selected
+            && let Some(project) = app.state.projects.first_mut()
+            && let Some(agent) = project.agent_mut(chief)
+        {
+            demo::rich_text(agent);
+        }
         if demo && std::env::args().any(|arg| arg == "--image") {
             app.images.push(paste::sample());
         }

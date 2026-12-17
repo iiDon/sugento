@@ -68,6 +68,8 @@ pub enum Event {
     CopyCode(u64, usize, String),
     /// The moment of "Copied" on a code block may be over.
     CopyShown,
+    /// A link of a message: its address, opened in the browser.
+    OpenLink(String),
 }
 
 pub fn update(app: &mut App, event: Event) -> Task<Message> {
@@ -83,6 +85,16 @@ pub fn update(app: &mut App, event: Event) -> Task<Message> {
             let wait = async { tokio::time::sleep(COPIED).await };
             let over = Task::perform(wait, |()| Message::Chat(Event::CopyShown));
             Task::batch([iced::clipboard::write(code), over])
+        }
+        Event::OpenLink(address) => {
+            // Checked again here, whatever sent it: only web and mail
+            // addresses are ever opened, and never through a shell.
+            if let Some(address) = super::markdown::safe_link(&address)
+                && crate::link_command(&address).spawn().is_err()
+            {
+                app.notice = Some(words::OPEN_FAILED.to_owned());
+            }
+            Task::none()
         }
         Event::CopyShown => {
             // A later copy keeps its own moment.
