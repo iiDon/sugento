@@ -358,11 +358,11 @@ mod tests {
         // Model chips (card pill, chat header, team popup, Settings Team
         // page) and the model picker's tool rows.
         let ui = file("ui.rs");
-        assert!(ui.contains("row![provider_mark(spec.provider, size * 1.25), name]"));
+        assert!(ui.contains("row![provider_mark(spec.provider, size * mark::CHIP), name]"));
         assert!(ui.contains("container(model_chip(&agent.spec, z(SMALL)))"));
         assert!(ui.contains("model_chip(&agent.spec, text_size::CAPTION)"));
         assert!(ui.contains("container(model_chip(spec, text_size::LABEL))"));
-        assert!(ui.contains("provider_mark(*provider, 18.0)"));
+        assert!(ui.contains("provider_mark(*provider, mark::PICKER)"));
         // The map circles' corner badge.
         assert_eq!(ui.matches("mark: Some(agent.spec.provider)").count(), 2);
         assert!(file("map.rs").contains("crate::icons::draw_provider_mark(frame, provider"));

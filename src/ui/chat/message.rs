@@ -23,7 +23,7 @@ use crate::ui::{El, action_chips, copy_button, tool_color, undo_button, words_wi
 /// The widest a message gets, so that lines stay easy to read.
 const WIDEST: f32 = 720.0;
 /// The room beside mail, on the side it did not come from.
-const ASIDE: f32 = 28.0;
+const ASIDE: f32 = sp::S28;
 /// How much of a message its quote shows, in characters.
 const QUOTED: usize = 120;
 

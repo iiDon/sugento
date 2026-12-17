@@ -25,7 +25,7 @@ use crate::model::{AgentId, Card, Kind, Project, Provider, Role};
 use crate::shortcuts::{Shortcut, modifier};
 use crate::style::{
     CARD, GREEN, LINE, MUTED, ORANGE, RED, TEXT, TEXT_2, VIOLET, alpha, icon_size, input, line,
-    nav, panel, radius, semibold, sheet, sp, text_size, wash,
+    mark, nav, panel, radius, semibold, sheet, sp, text_size, wash,
 };
 use crate::{App, Message, Side, digest, question, status, words};
 
@@ -1021,7 +1021,7 @@ fn result<'a>(palette: &'a Palette, at: usize, item: &'a Item) -> Element<'a, Me
         .wrapping(Wrapping::None);
     // An agent's model comes with its tool's mark, as on cards and chats.
     let detail: Element<'a, Message> = match item.tool {
-        Some(tool) => row![provider_mark(tool, text_size::CAPTION + 3.0), detail]
+        Some(tool) => row![provider_mark(tool, text_size::CAPTION * mark::CHIP), detail]
             .spacing(sp::S6)
             .align_y(Center)
             .into(),

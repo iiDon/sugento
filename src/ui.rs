@@ -3827,7 +3827,7 @@ fn model_chip<'a>(spec: &ModelSpec, size: f32) -> El<'a> {
         .size(size)
         .color(TEXT)
         .wrapping(text::Wrapping::None);
-    let chip = row![provider_mark(spec.provider, size * 1.25), name]
+    let chip = row![provider_mark(spec.provider, size * mark::CHIP), name]
         .spacing(size * mark::GAP)
         .align_y(Center);
     tip(chip, words::full_model(spec))
@@ -7331,7 +7331,7 @@ fn model_picker<'a>(
         models = models.push(
             container(
                 row![
-                    provider_mark(*provider, 18.0),
+                    provider_mark(*provider, mark::PICKER),
                     text(words::tool(*provider))
                         .size(text_size::LABEL)
                         .font(bold()),
@@ -7381,7 +7381,7 @@ fn model_picker<'a>(
                     .width(Fill)
                     .padding(Padding {
                         left: sp::S36,
-                        ..Padding::from([8, 10])
+                        ..Padding::from([sp::S8, sp::S10])
                     })
                     .style(nav(on))
                     .on_press_maybe((usable || on).then(|| pick(clicked))),

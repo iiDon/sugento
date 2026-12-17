@@ -228,6 +228,10 @@ pub const SMALL: f32 = text_size::CAPTION;
 /// A tool's initial in its coloured square stands in for the tool's logo, so
 /// it is sized like an icon: a share of the square, with rounded corners.
 pub mod mark {
+    /// Chip and palette badges scale with the adjacent text.
+    pub const CHIP: f32 = 1.25;
+    /// Tool heading in the model picker.
+    pub const PICKER: f32 = 18.0;
     /// The letter, as a share of the square.
     pub const INK: f32 = 0.65;
     /// The corner, as a share of the square.
