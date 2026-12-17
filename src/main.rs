@@ -14,6 +14,8 @@ mod card_tools;
 mod chatlog;
 mod claude_files;
 mod column_actions;
+#[cfg(windows)]
+mod crash;
 mod demo;
 mod digest;
 mod events;
@@ -451,6 +453,10 @@ fn main() -> iced::Result {
         Some(Ok(taken)) => taken.lock(),
         None => None,
     };
+    #[cfg(windows)]
+    if _lock.is_some() {
+        crash::install();
+    }
     // A copy running without the lock must leave the owner's log alone.
     if let Some(owner) = &_lock {
         store::start_exit_log(owner);
