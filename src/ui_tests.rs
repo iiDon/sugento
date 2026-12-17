@@ -6672,14 +6672,24 @@ fn ctrl_j_cycles_everything_that_needs_you_in_order() {
     use crate::shortcuts::Shortcut as S;
     let mut app = demo_app();
     let all = crate::palette::waiting(&app.state.projects);
-    // The same things the "needs you" numbers count.
-    let counted: usize = app
+    // The cards the red badges count, and the open questions of the
+    // orchestrator and team leads.
+    let cards: usize = app
         .state
         .projects
         .iter()
-        .map(|p| crate::status::needs_you_count(p, None))
+        .map(|p| crate::stage::your_call(p, &(0..p.repos.len()).collect::<Vec<_>>()))
         .sum();
-    assert_eq!(all.len(), counted);
+    let asks = app
+        .state
+        .projects
+        .iter()
+        .flat_map(|p| p.agents.iter().map(move |a| (p, a)))
+        .filter(|(_, a)| !matches!(a.role, model::Role::Worker { .. }))
+        .filter(|(p, a)| crate::status::of_agent(p, a).needs_you())
+        .count();
+    let jumps_to_cards = all.iter().filter(|g| matches!(g, Go::Card(..))).count();
+    assert_eq!((jumps_to_cards, all.len() - jumps_to_cards), (cards, asks));
     assert!(all.len() >= 2, "{all:?}");
     let mut seen = Vec::new();
     for _ in 0..=all.len() {

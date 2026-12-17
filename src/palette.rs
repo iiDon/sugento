@@ -20,7 +20,7 @@ use iced::widget::{
 use iced::{Background, Border, Center, Color, Element, Fill, Font, Padding, Task, Theme};
 
 use crate::icons::{Icon, icon};
-use crate::model::{AgentId, Project, Role, Thread};
+use crate::model::{AgentId, Card, Kind, Project, Role, Thread};
 use crate::shortcuts::{Shortcut, modifier};
 use crate::style::{
     CARD, GREEN, LINE, MUTED, ORANGE, RED, SHADE, TEXT, TEXT_2, VIOLET, icon_size, input, line,
@@ -378,21 +378,28 @@ pub fn marks(query: &str, text: &str) -> Vec<Range<usize>> {
 
 // ---------------------------------------------------------------- what needs you
 
+/// Is the card drawn in a "Your call" column? The rule of `stage::counts`,
+/// where every card count on the board and the red badge come from, so
+/// Ctrl+J stops at exactly the cards those numbers count.
+fn your_call(project: &Project, card: &Card) -> bool {
+    !card.is_archived()
+        && project
+            .column_for(card)
+            .is_some_and(|column| column.kind == Kind::NeedsYou)
+}
+
 /// Everything that needs the user, in a fixed order: project by project as
-/// in the list, and in each one the longest wait first. The rule is the one
-/// of the "needs you" counts (`status::needs_you_count`): the tasks in "Your
-/// call", and the questions of the orchestrator and team leads.
+/// in the list, and in each one the longest wait first (the wait as the
+/// away digest dates it). That is the cards in "Your call", and the open
+/// questions of the orchestrator and team leads.
 pub fn waiting(projects: &[Project]) -> Vec<Go> {
     let mut all = Vec::new();
     for project in projects {
         let mut here: Vec<(u64, Go)> = Vec::new();
-        for card in project.cards.iter().filter(|c| !c.is_over()) {
+        for card in project.cards.iter().filter(|c| your_call(project, c)) {
             let state = status::of_card(project, card);
-            if state.needs_you() {
-                let since =
-                    digest::action(project, card, &state).map_or(card.updated, |(_, at)| at);
-                here.push((since, Go::Card(project.key, card.id)));
-            }
+            let since = digest::action(project, card, &state).map_or(card.updated, |(_, at)| at);
+            here.push((since, Go::Card(project.key, card.id)));
         }
         let bosses = project
             .agents
@@ -472,21 +479,22 @@ pub fn items(app: &App) -> Vec<Item> {
     if let Some(project) = current {
         for card in &project.cards {
             let mut item = card_item(project, card, None);
+            if your_call(project, card) {
+                let state = status::of_card(project, card);
+                let what = digest::action(project, card, &state)
+                    .map_or(Kind::NeedsYou.hint(), |(what, _)| what);
+                item.icon = Icon::Alert;
+                item.tint = RED;
+                item.boost = NEEDS_YOU;
+                item.detail = format!("{} \u{b7} {what}", Kind::NeedsYou.title());
+                asks.push(item);
+                continue;
+            }
             if card.is_over() {
                 over.push(item);
                 continue;
             }
             let state = status::of_card(project, card);
-            if state.needs_you() {
-                let what = digest::action(project, card, &state)
-                    .map_or("Waiting for your decision", |(what, _)| what);
-                item.icon = Icon::Alert;
-                item.tint = RED;
-                item.boost = NEEDS_YOU;
-                item.detail = format!("{} \u{b7} {what}", crate::model::Kind::NeedsYou.title());
-                asks.push(item);
-                continue;
-            }
             if state.is_problem() && project.agent(card.worker).is_some() {
                 retry.push(Item {
                     go: Go::Retry(project.key, card.worker),
