@@ -2565,6 +2565,9 @@ impl App {
                     && old != column
                     && old != 0
                 {
+                    // A second move supersedes the first flight, including
+                    // its reserved slot and cached title. Other cards keep flying.
+                    self.ghosts.retain(|g| (g.project, g.card) != key);
                     // The card folds up in its old place and flies to its new one.
                     let updated = self.faces.get(&key).map_or(card.updated, |face| face.2);
                     self.ghosts.push(Ghost {
@@ -2594,6 +2597,7 @@ impl App {
             .copied()
             .collect();
         for key in gone {
+            self.ghosts.retain(|g| (g.project, g.card) != key);
             let column = self.seen.remove(&key);
             let face = self.faces.remove(&key);
             if !still && let (Some((column, _)), Some((repo, title, updated))) = (column, face) {
@@ -10619,6 +10623,49 @@ pub(crate) mod tests {
         app.popup = Some((card + 1, Instant::now()));
         let _ = app.update(Message::DismissCard(card));
         assert_eq!(app.popup.unwrap().0, card + 1);
+    }
+
+    #[test]
+    fn rapid_moves_replace_only_the_same_cards_flight() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state = crate::demo::state();
+        app.state.current = Some(0);
+        let project = &mut app.state.projects[0];
+        project.cards.truncate(2);
+        for card in &mut project.cards {
+            card.marks = Default::default();
+            card.kind = Kind::Working;
+        }
+        let first = project.cards[0].id;
+        app.watch_cards();
+        for card in &mut app.state.projects[0].cards {
+            card.kind = Kind::InReview;
+        }
+        app.watch_cards();
+        assert_eq!(app.hops().len(), 2);
+        let card = &mut app.state.projects[0].cards[0];
+        card.kind = Kind::Working;
+        card.title = "Changed".into();
+        card.design.emoji.clear();
+        app.watch_cards();
+        assert_eq!(app.hops().len(), 2);
+        let title = app.fly_title(first, 180.0, |s, _| s.to_owned()).unwrap();
+        assert_eq!(&*title, "Changed");
+
+        let _ = app.update(Message::Resized(iced::Size::ZERO));
+        assert!(app.hops().is_empty());
+        let _ = app.update(Message::Resized(iced::Size::new(1100.0, 700.0)));
+        assert_eq!(app.arrive(first), 1.0);
+        app.state.projects[0].cards[0].kind = Kind::InReview;
+        app.watch_cards();
+        assert_eq!(app.hops().len(), 1);
+        let _ = app.update(Message::ToggleMotion);
+        assert!(app.hops().is_empty());
+        app.state.projects[0].cards[0].kind = Kind::Working;
+        app.watch_cards();
+        assert!(app.hops().is_empty());
+        assert_eq!(app.arrive(first), 1.0);
     }
 
     #[test]

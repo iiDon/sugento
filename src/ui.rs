@@ -3214,6 +3214,10 @@ fn gone_view<'a>(
         Left::Shipped => 0.0,
     };
     if matches!(how, Left::Moved | Left::Ended(_)) {
+        if fade == 0.0 {
+            // Keep only the gap. Even colour emoji must leave with the title.
+            return Space::new().width(Fill).height(z(height)).into();
+        }
         // It keeps the look of a card and folds up to one line of title at
         // the top of its place, where the flying card takes over (#471).
         let title = flying_title(app, card, wide).map_or(title, |cut| cut.to_string());
@@ -3230,7 +3234,7 @@ fn gone_view<'a>(
             text(title)
                 .size(z(text_size::BODY))
                 .font(semibold())
-                .color(TEXT.scale_alpha(fade * (1.0 - 0.4 * shown)))
+                .color(TEXT.scale_alpha(1.0 - 0.4 * shown))
                 .wrapping(text::Wrapping::None),
         )
         .width(Fill)
@@ -3242,11 +3246,7 @@ fn gone_view<'a>(
             left: z(sp::S12 + (map::FLY_TEXT_X - sp::S12) * k),
         })
         .clip(true)
-        .style(panel(
-            fill.scale_alpha(fade),
-            outline.scale_alpha(fade),
-            radius::LG,
-        ));
+        .style(panel(fill, outline, radius::LG));
         return container(shape)
             .width(Fill)
             .height(Length::Fixed(z(height)))

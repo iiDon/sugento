@@ -919,11 +919,14 @@ pub struct Spark {
 }
 
 /// How tall a flying card is: one line of title with the card's padding.
-pub const FLY_H: f32 = 2.0 * sp::S12 + 20.0;
+pub const FLY_H: f32 = 2.0 * sp::S12 + FLY_LINE;
+pub const FLY_LINE: f32 = 20.0;
 /// How far a flying card rises above its straight path at mid-flight.
 const ARC: f32 = 18.0;
 /// How much bigger a flying card is at mid-flight, as if lifted off.
 const LIFT: f32 = 0.04;
+/// The real card finishes opening on its own after the overlay fades.
+const FADE_END: f32 = 0.6;
 /// Width of the stage colour bar on the left of a flying card.
 const BAR: f32 = 3.0;
 
@@ -974,11 +977,25 @@ pub struct HopFrame {
     pub alpha: f32,
 }
 
+impl HopFrame {
+    fn title_alpha(self, above: impl Iterator<Item = Self>) -> f32 {
+        let line = Rectangle {
+            x: self.card.x + FLY_TEXT_X,
+            y: self.card.center_y() - FLY_LINE / 2.0,
+            width: fly_room(self.card.width),
+            height: FLY_LINE,
+        };
+        above
+            .filter(|other| line.intersects(&other.card))
+            .fold(self.alpha, |alpha, other| alpha * (1.0 - other.alpha))
+    }
+}
+
 impl Hop {
     /// The card at `fly` and `open` (see [`Flight::at`]); `None` before it
     /// leaves and once the real card has opened in its new place.
     pub fn frame(&self, fly: f32, open: f32) -> Option<HopFrame> {
-        if fly <= 0.0 || open >= 0.6 {
+        if fly <= 0.0 || open >= FADE_END {
             return None;
         }
         let at = ease(fly);
@@ -999,7 +1016,7 @@ impl Hop {
             lift,
             accent: at,
             // Once landed it fades while the real card opens under it.
-            alpha: 1.0 - ease(open / 0.6),
+            alpha: 1.0 - ease(open / FADE_END),
         })
     }
 }
@@ -1055,7 +1072,7 @@ impl Sparks {
         });
         let hops = self.hops.iter().filter_map(|hop| {
             let (_, open) = hop.flight.at(now);
-            (open < 1.0).then(|| hop.flight.start.max(now + ambient::GLIDE))
+            (open < FADE_END).then(|| hop.flight.start.max(now + ambient::GLIDE))
         });
         let cheers = self
             .cheers
@@ -1099,10 +1116,16 @@ impl canvas::Program<Message> for Sparks {
             let (fly, open) = spark.flight.at(now);
             draw_spark(&mut frame, spark, fly, open);
         }
-        for hop in &self.hops {
+        let visible = |hop: &Hop| {
             let (fly, open) = hop.flight.at(now);
-            if let Some(at) = hop.frame(fly, open) {
-                draw_hop(&mut frame, hop, at);
+            hop.frame(fly, open)
+        };
+        for (i, hop) in self.hops.iter().enumerate() {
+            if let Some(at) = visible(hop) {
+                // iced paints all canvas text above all paths. Don't let
+                // the lower title show through a card crossing over it.
+                let title_alpha = at.title_alpha(self.hops[i + 1..].iter().filter_map(visible));
+                draw_hop(&mut frame, hop, at, title_alpha);
             }
         }
         for cheer in &self.cheers {
@@ -1356,7 +1379,7 @@ fn soft_shadow(frame: &mut Frame, card: Rectangle, lift: f32, alpha: f32) {
 
 /// A flying card: the card's surface, outline, corners and shadow, a bar
 /// in the colour of the stage it goes to, and its title on one line.
-fn draw_hop(frame: &mut Frame, hop: &Hop, at: HopFrame) {
+fn draw_hop(frame: &mut Frame, hop: &Hop, at: HopFrame, title_alpha: f32) {
     let HopFrame {
         card,
         lift,
@@ -1384,11 +1407,14 @@ fn draw_hop(frame: &mut Frame, hop: &Hop, at: HopFrame) {
         radius::XS.into(),
     );
     frame.fill(&bar, hop.accent.scale_alpha(alpha * (0.45 + 0.55 * accent)));
+    if title_alpha <= 0.0 {
+        return;
+    }
     // Same size every frame, so the renderer keeps the shaped text.
     frame.fill_text(canvas::Text {
         content: hop.title.to_string(),
         position: Point::new(card.x + FLY_TEXT_X, card.center_y()),
-        color: TEXT.scale_alpha(alpha),
+        color: TEXT.scale_alpha(title_alpha),
         size: text_size::BODY.into(),
         font: semibold(),
         align_y: iced::alignment::Vertical::Center,
@@ -1671,7 +1697,33 @@ mod tests {
         assert_eq!(sparks.next_frame(start), Some(flight.start));
         let flying = after(start, 0.5);
         assert_eq!(sparks.next_frame(flying), Some(flying + ambient::GLIDE));
-        assert_eq!(sparks.next_frame(after(start, 1.2)), None);
+        // The overlay fades by 0.95s, the real card opens until 1.15s.
+        assert!(sparks.next_frame(after(start, 0.94)).is_some());
+        assert_eq!(sparks.next_frame(after(start, 0.96)), None);
+
+        let mut pair = sparks;
+        pair.hops.push(hop(Flight {
+            start: after(start, 0.8),
+            ..flight
+        }));
+        let later = after(start, 1.0);
+        assert_eq!(pair.next_frame(later), Some(later + ambient::GLIDE));
+        assert_eq!(pair.next_frame(after(start, 1.46)), None);
+    }
+
+    #[test]
+    fn only_the_front_title_shows_when_flights_cross() {
+        let flight = hop(Flight {
+            start: Instant::now(),
+            fly: 0.35,
+            open: 0.5,
+        });
+        let back = flight.frame(0.5, 0.0).unwrap();
+        let apart = flight.frame(1.0, 0.0).unwrap();
+        assert_eq!(back.title_alpha([apart].into_iter()), 1.0);
+        assert_eq!(back.title_alpha([back].into_iter()), 0.0);
+        let fading = HopFrame { alpha: 0.3, ..back };
+        assert_eq!(back.title_alpha([fading].into_iter()), 0.7);
     }
 }
 
