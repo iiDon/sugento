@@ -10,6 +10,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use iced::widget::canvas::{self, Frame, Path, Stroke};
@@ -18,7 +19,10 @@ use iced::{Color, Point, Rectangle, Renderer, Size, Theme, Vector, mouse};
 use crate::Message;
 use crate::ambient;
 use crate::model::AgentId;
-use crate::style::{BG, BLUE, GREEN, LINE, MUTED, ORANGE, TEXT, VIOLET, bold, mix};
+use crate::style::{
+    BG, BLUE, GREEN, LINE, MUTED, ORANGE, SHADOW_CARD, TASK, TASK_LINE, TEXT, VIOLET, bold, mix,
+    radius, semibold, sp, text_size,
+};
 
 /// The map's own height, before it is scaled to the strip.
 pub const HEIGHT: f32 = 156.0;
@@ -914,6 +918,92 @@ pub struct Spark {
     pub color: Color,
 }
 
+/// How tall a flying card is: one line of title with the card's padding.
+pub const FLY_H: f32 = 2.0 * sp::S12 + 20.0;
+/// How far a flying card rises above its straight path at mid-flight.
+const ARC: f32 = 18.0;
+/// How much bigger a flying card is at mid-flight, as if lifted off.
+const LIFT: f32 = 0.04;
+/// Width of the stage colour bar on the left of a flying card.
+const BAR: f32 = 3.0;
+
+/// Where the title of a flying card starts, from its left edge.
+pub const FLY_TEXT_X: f32 = sp::S12 + BAR + sp::S4;
+
+/// Room for the title of a flying card `width` wide.
+pub fn fly_room(width: f32) -> f32 {
+    (width - FLY_TEXT_X - sp::S12).max(0.0)
+}
+
+/// Slow, fast, slow: the card starts and lands gently.
+pub fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// A card on its way to another column: a compact copy of the card with
+/// its title, drawn on top of the boards so the board is not rebuilt for
+/// it (#471).
+pub struct Hop {
+    /// The card's old place.
+    pub from: Rectangle,
+    /// Its new place.
+    pub to: Rectangle,
+    pub flight: Flight,
+    /// The colour of the stage it goes to.
+    pub accent: Color,
+    /// The title, already cut to one line when the flight started, so
+    /// drawing a frame measures no text.
+    pub title: Arc<str>,
+}
+
+/// Where a flying card is and how it looks in one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HopFrame {
+    /// The card's box, lift included.
+    pub card: Rectangle,
+    /// 0 on the ground, 1 at the top of the flight.
+    pub lift: f32,
+    /// How much of the destination's colour it shows (0 to 1).
+    pub accent: f32,
+    /// How visible it is (0 to 1).
+    pub alpha: f32,
+}
+
+impl Hop {
+    /// The card at `fly` and `open` (see [`Flight::at`]); `None` before it
+    /// leaves and once the real card has opened in its new place.
+    pub fn frame(&self, fly: f32, open: f32) -> Option<HopFrame> {
+        if fly <= 0.0 || open >= 0.6 {
+            return None;
+        }
+        let at = ease(fly);
+        let lift = (fly * std::f32::consts::PI).sin();
+        let lerp = |a: f32, b: f32| a + (b - a) * at;
+        let width = lerp(self.from.width, self.to.width);
+        let center = Point::new(
+            lerp(self.from.x, self.to.x) + width / 2.0,
+            lerp(self.from.y, self.to.y) + FLY_H / 2.0 - ARC * lift,
+        );
+        let grow = 1.0 + LIFT * lift;
+        let size = iced::Size::new(width * grow, FLY_H * grow);
+        Some(HopFrame {
+            card: Rectangle::new(
+                Point::new(center.x - size.width / 2.0, center.y - size.height / 2.0),
+                size,
+            ),
+            lift,
+            accent: at,
+            // Once landed it fades while the real card opens under it.
+            alpha: 1.0 - ease(open / 0.6),
+        })
+    }
+}
+
 /// A merged task celebrating in its place.
 pub struct Cheer {
     /// The card's place.
@@ -947,6 +1037,7 @@ impl Cheer {
 /// without a message: the board is not rebuilt or laid out for it.
 pub struct Sparks {
     pub sparks: Vec<Spark>,
+    pub hops: Vec<Hop>,
     pub cheers: Vec<Cheer>,
     pub zoom: f32,
     /// False when motion is reduced or the window is hidden: then it asks
@@ -962,12 +1053,16 @@ impl Sparks {
             let (_, open) = spark.flight.at(now);
             (open < 1.0).then(|| spark.flight.start.max(now + ambient::GLIDE))
         });
+        let hops = self.hops.iter().filter_map(|hop| {
+            let (_, open) = hop.flight.at(now);
+            (open < 1.0).then(|| hop.flight.start.max(now + ambient::GLIDE))
+        });
         let cheers = self
             .cheers
             .iter()
             .filter(|cheer| cheer.at(now) < 1.0)
             .map(|_| now + ambient::GLIDE);
-        sparks.chain(cheers).min()
+        sparks.chain(hops).chain(cheers).min()
     }
 }
 
@@ -1003,6 +1098,12 @@ impl canvas::Program<Message> for Sparks {
         for spark in &self.sparks {
             let (fly, open) = spark.flight.at(now);
             draw_spark(&mut frame, spark, fly, open);
+        }
+        for hop in &self.hops {
+            let (fly, open) = hop.flight.at(now);
+            if let Some(at) = hop.frame(fly, open) {
+                draw_hop(&mut frame, hop, at);
+            }
         }
         for cheer in &self.cheers {
             draw_cheer(&mut frame, cheer, cheer.at(now));
@@ -1229,6 +1330,72 @@ impl Spark {
     }
 }
 
+/// A soft shadow under a rounded box, made of a few widening layers since
+/// a canvas has no blur. Follows the card's shadow token, raised by `lift`.
+fn soft_shadow(frame: &mut Frame, card: Rectangle, lift: f32, alpha: f32) {
+    let shadow = SHADOW_CARD;
+    let blur = shadow.blur_radius + 10.0 * lift;
+    let drop = shadow.offset.y + 6.0 * lift;
+    let strength = shadow.color.a + 0.12 * lift;
+    const LAYERS: usize = 4;
+    for layer in 1..=LAYERS {
+        let spread = blur * layer as f32 / LAYERS as f32;
+        let shape = Path::rounded_rectangle(
+            Point::new(card.x - spread / 2.0, card.y + drop - spread / 2.0),
+            iced::Size::new(card.width + spread, card.height + spread),
+            (radius::LG + spread / 2.0).into(),
+        );
+        frame.fill(
+            &shape,
+            shadow
+                .color
+                .scale_alpha(alpha * strength / shadow.color.a / LAYERS as f32),
+        );
+    }
+}
+
+/// A flying card: the card's surface, outline, corners and shadow, a bar
+/// in the colour of the stage it goes to, and its title on one line.
+fn draw_hop(frame: &mut Frame, hop: &Hop, at: HopFrame) {
+    let HopFrame {
+        card,
+        lift,
+        accent,
+        alpha,
+    } = at;
+    if alpha <= 0.0 {
+        return;
+    }
+    soft_shadow(frame, card, lift, alpha);
+    let shape = Path::rounded_rectangle(card.position(), card.size(), radius::LG.into());
+    frame.fill(
+        &shape,
+        mix(TASK, hop.accent, 0.08 * accent).scale_alpha(alpha),
+    );
+    frame.stroke(
+        &shape,
+        Stroke::default()
+            .with_color(mix(TASK_LINE, hop.accent, 0.2 + 0.35 * accent).scale_alpha(alpha))
+            .with_width(sp::HAIR),
+    );
+    let bar = Path::rounded_rectangle(
+        Point::new(card.x + sp::S8, card.y + sp::S12),
+        iced::Size::new(BAR, card.height - 2.0 * sp::S12),
+        radius::XS.into(),
+    );
+    frame.fill(&bar, hop.accent.scale_alpha(alpha * (0.45 + 0.55 * accent)));
+    // Same size every frame, so the renderer keeps the shaped text.
+    frame.fill_text(canvas::Text {
+        content: hop.title.to_string(),
+        position: Point::new(card.x + FLY_TEXT_X, card.center_y()),
+        color: TEXT.scale_alpha(alpha),
+        size: text_size::BODY.into(),
+        font: semibold(),
+        align_y: iced::alignment::Vertical::Center,
+        ..canvas::Text::default()
+    });
+}
+
 fn draw_spark(frame: &mut Frame, spark: &Spark, fly: f32, open: f32) {
     let slot = spark.slot;
     let target = spark.target();
@@ -1375,6 +1542,7 @@ mod tests {
         };
         let sparks = Sparks {
             sparks: vec![spark(flight)],
+            hops: Vec::new(),
             cheers: Vec::new(),
             zoom: 1.0,
             live: true,
@@ -1388,6 +1556,7 @@ mod tests {
         assert_eq!(sparks.next_frame(after(start, 1.2)), None);
         let empty = Sparks {
             sparks: Vec::new(),
+            hops: Vec::new(),
             cheers: Vec::new(),
             zoom: 1.0,
             live: true,
@@ -1413,11 +1582,95 @@ mod tests {
         assert_eq!(ended.at(after(start, 1.15)), 1.0);
         let sparks = Sparks {
             sparks: Vec::new(),
+            hops: Vec::new(),
             cheers: vec![ended],
             zoom: 1.0,
             live: true,
         };
         assert!(sparks.next_frame(after(start, 0.5)).is_some());
+        assert_eq!(sparks.next_frame(after(start, 1.2)), None);
+    }
+
+    fn hop(flight: Flight) -> Hop {
+        Hop {
+            from: Rectangle::new(Point::new(10.0, 100.0), iced::Size::new(200.0, 151.0)),
+            to: Rectangle::new(Point::new(400.0, 300.0), iced::Size::new(240.0, 151.0)),
+            flight,
+            accent: GREEN,
+            title: "Cache the product images".into(),
+        }
+    }
+
+    #[test]
+    fn the_easing_starts_and_lands_gently() {
+        assert_eq!(ease(0.0), 0.0);
+        assert_eq!(ease(1.0), 1.0);
+        assert!((ease(0.5) - 0.5).abs() < 1e-6);
+        // Symmetric, always moving forward, and slow at both ends.
+        let mut last = 0.0;
+        for step in 1..=100 {
+            let t = step as f32 / 100.0;
+            assert!(ease(t) >= last);
+            assert!((ease(t) + ease(1.0 - t) - 1.0).abs() < 1e-5);
+            last = ease(t);
+        }
+        assert!(ease(0.1) < 0.1 && ease(0.9) > 0.9);
+    }
+
+    #[test]
+    fn a_flying_card_goes_from_its_old_place_to_its_new_one() {
+        let hop = hop(Flight {
+            start: Instant::now(),
+            fly: 0.35,
+            open: 0.5,
+        });
+        // Not drawn before it leaves: the card in the old lane shows it.
+        assert_eq!(hop.frame(0.0, 0.0), None);
+        // Leaves from the top of its old place, the compact size, no lift.
+        let first = hop.frame(1e-4, 0.0).unwrap();
+        assert!((first.card.x - hop.from.x).abs() < 0.1);
+        assert!((first.card.y - hop.from.y).abs() < 0.1);
+        assert!((first.card.height - FLY_H).abs() < 0.1);
+        assert!(first.accent < 0.01 && first.alpha == 1.0);
+        // Mid-flight: half way, lifted above the straight line and a little
+        // bigger, with a stronger shadow.
+        let mid = hop.frame(0.5, 0.0).unwrap();
+        assert!((mid.lift - 1.0).abs() < 1e-5);
+        assert!((mid.accent - 0.5).abs() < 1e-5);
+        let straight = (hop.from.y + hop.to.y) / 2.0 + FLY_H / 2.0;
+        assert!((mid.card.center_y() - (straight - ARC)).abs() < 0.1);
+        assert!((mid.card.height - FLY_H * (1.0 + LIFT)).abs() < 0.1);
+        assert!((mid.card.width - 220.0 * (1.0 + LIFT)).abs() < 0.1);
+        // Landed: exactly on the new place, in the new stage's colour.
+        let landed = hop.frame(1.0, 0.0).unwrap();
+        assert!((landed.card.x - hop.to.x).abs() < 0.1);
+        assert!((landed.card.y - hop.to.y).abs() < 0.1);
+        assert!((landed.card.width - hop.to.width).abs() < 0.1);
+        assert!(landed.lift.abs() < 1e-5 && landed.accent == 1.0);
+        // Then it fades while the real card opens, and is gone.
+        let fading = hop.frame(1.0, 0.3).unwrap();
+        assert!(fading.alpha > 0.0 && fading.alpha < 1.0);
+        assert_eq!(hop.frame(1.0, 0.6), None);
+    }
+
+    #[test]
+    fn a_flying_card_asks_for_frames_only_while_it_moves() {
+        let start = Instant::now();
+        let flight = Flight {
+            start: after(start, 0.3),
+            fly: 0.35,
+            open: 0.5,
+        };
+        let sparks = Sparks {
+            sparks: Vec::new(),
+            hops: vec![hop(flight)],
+            cheers: Vec::new(),
+            zoom: 1.0,
+            live: true,
+        };
+        assert_eq!(sparks.next_frame(start), Some(flight.start));
+        let flying = after(start, 0.5);
+        assert_eq!(sparks.next_frame(flying), Some(flying + ambient::GLIDE));
         assert_eq!(sparks.next_frame(after(start, 1.2)), None);
     }
 }

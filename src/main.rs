@@ -129,6 +129,15 @@ const SLOW_TICK: Duration = Duration::from_millis(33 * SLOW_STEPS);
 /// The time between two frames of a slide: about 60 a second.
 const GLIDE: Duration = ambient::GLIDE;
 
+/// A card's title as its card shows it: its emoji, if it has one, first.
+fn card_title(card: &Card) -> String {
+    if card.design.emoji.is_empty() {
+        card.title.clone()
+    } else {
+        format!("{} {}", card.design.emoji, card.title)
+    }
+}
+
 /// How many fast steps one tick stands for. Only real motion (flying cards,
 /// sliding panes) needs the fast tick; slow motion asks for its own frames
 /// (see `ambient`). A minimised window ticks slowly whatever moves on it.
@@ -632,6 +641,9 @@ pub struct Ghost {
     updated: u64,
     title: String,
     at: Instant,
+    /// The title cut to one line of the flying card, for each width it was
+    /// cut for. Cut once per flight, not on every frame (#471).
+    fitted: std::cell::RefCell<Vec<(f32, std::sync::Arc<str>)>>,
 }
 
 /// How long a leaving card's outline takes to fade.
@@ -2373,6 +2385,35 @@ impl App {
             .collect()
     }
 
+    /// The title of a card on its way to another column, cut by `fit` to
+    /// `room` pixels. Cut once per flight and width, then reused, so a frame
+    /// of the flight measures no text (#471).
+    pub fn fly_title(
+        &self,
+        card: u64,
+        room: f32,
+        fit: impl FnOnce(&str, f32) -> String,
+    ) -> Option<std::sync::Arc<str>> {
+        let current = self.state.current;
+        let ghost = self
+            .ghosts
+            .iter()
+            .rev()
+            .find(|g| Some(g.project) == current && g.card == card)?;
+        let room = room.round();
+        let mut fitted = ghost.fitted.borrow_mut();
+        if let Some((_, title)) = fitted.iter().find(|(width, _)| *width == room) {
+            return Some(title.clone());
+        }
+        let title: std::sync::Arc<str> = fit(&ghost.title, room).into();
+        // A few widths at most: the old lane and the flight.
+        if fitted.len() >= 4 {
+            fitted.remove(0);
+        }
+        fitted.push((room, title.clone()));
+        Some(title)
+    }
+
     /// How brightly a lead's board is lit by a worker landing on it (1 down
     /// to 0).
     pub fn landing(&self, lead: AgentId) -> f32 {
@@ -2524,7 +2565,7 @@ impl App {
                     && old != column
                     && old != 0
                 {
-                    // The card shrinks into a spark in its old place.
+                    // The card folds up in its old place and flies to its new one.
                     let updated = self.faces.get(&key).map_or(card.updated, |face| face.2);
                     self.ghosts.push(Ghost {
                         project: pi,
@@ -2534,12 +2575,13 @@ impl App {
                         how,
                         card: card.id,
                         updated,
-                        title: card.title.clone(),
+                        title: card_title(card),
                         at: now,
+                        fitted: Default::default(),
                     });
                 }
                 self.faces
-                    .insert(key, (card.repo, card.title.clone(), card.updated));
+                    .insert(key, (card.repo, card_title(card), card.updated));
             }
         }
         self.watched = true;
@@ -2565,6 +2607,7 @@ impl App {
                     updated,
                     title,
                     at: now,
+                    fitted: Default::default(),
                 });
             }
         }
@@ -10576,6 +10619,45 @@ pub(crate) mod tests {
         app.popup = Some((card + 1, Instant::now()));
         let _ = app.update(Message::DismissCard(card));
         assert_eq!(app.popup.unwrap().0, card + 1);
+    }
+
+    #[test]
+    fn a_flying_cards_title_is_cut_once_not_on_every_frame() {
+        let (mut app, card, _) = merged_app();
+        app.state.current = Some(0);
+        app.watch_cards();
+        let lead = app.state.projects[0].lead_of(0).unwrap().id;
+        let finish = Action::FinishCard {
+            card,
+            outcome: card_tools::Outcome::Cancelled,
+            column: None,
+            summary: "x".to_owned(),
+        };
+        let _ = app.apply_actions(0, lead, vec![finish]);
+        app.state.projects[0].refresh_cards();
+        app.watch_cards();
+        let cuts = std::cell::Cell::new(0);
+        let fit = |title: &str, room: f32| {
+            cuts.set(cuts.get() + 1);
+            format!("{title} cut to {room}")
+        };
+        // Every board rebuild and frame of the flight asks again; only the
+        // first one cuts the title.
+        let first = app.fly_title(card, 180.2, fit).unwrap();
+        for _ in 0..60 {
+            let again = app.fly_title(card, 180.4, fit).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&first, &again));
+        }
+        assert_eq!(cuts.get(), 1);
+        assert!(first.ends_with("cut to 180"));
+        // The old lane is wider than the flight: cut once for it too.
+        let lane = app.fly_title(card, 230.0, fit).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &lane));
+        let _ = app.fly_title(card, 180.0, fit);
+        let _ = app.fly_title(card, 230.0, fit);
+        assert_eq!(cuts.get(), 2);
+        // A card that is not flying has no flying title.
+        assert!(app.fly_title(card + 1000, 180.0, fit).is_none());
     }
 
     #[test]

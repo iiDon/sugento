@@ -16,7 +16,7 @@ use crate::card_tools::Outcome;
 use crate::chatlog;
 use crate::icons::{Icon, icon, logo};
 use crate::map::Spinner;
-use crate::map::{self, Cheer, Flow, MapView, Mood, Node, Spark, Sparks};
+use crate::map::{self, Cheer, Flow, Hop, MapView, Mood, Node, Spark, Sparks};
 use crate::metrics::{self, Metrics};
 use crate::model::{Agent, AgentId, Card, Entry, Kind as Lane, Mode, Project, Role, Who, ago};
 use crate::model::{BoardColumn, EFFORTS, ModelSpec, Profile, Provider};
@@ -30,8 +30,8 @@ use crate::style::{
     card, column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::style::{
-    CARD_HOVER, CLAUDE, CONTROL_H, INK, SHADE, TEXT_2, icon_size, radius, semibold, sheet, soft,
-    soft_line, sp, text_size, wash,
+    CARD_HOVER, CLAUDE, CONTROL_H, INK, SHADE, TASK_LINE, TEXT_2, icon_size, radius, semibold,
+    sheet, soft, soft_line, sp, text_size, wash,
 };
 use crate::table::{self, Align};
 use crate::words;
@@ -39,6 +39,7 @@ use crate::{App, BOARD, Form, Message, Page, Row as Setting, SHRINK, Saved, Sett
 use iced::advanced::text::highlighter;
 use iced::widget::text::Span;
 use iced::widget::{rich_text, span};
+use std::sync::Arc;
 
 /// The colour that goes with a state.
 fn outcome_color(outcome: Outcome) -> Color {
@@ -1719,6 +1720,27 @@ fn life_h(item: &Card) -> f32 {
     if item.is_over() { 0.0 } else { LIFE_H }
 }
 
+/// `words` on one line of `room` pixels, cut with an ellipsis if they do
+/// not fit. Measured with the font they are shown in, so a wide letter
+/// cannot hide the ellipsis.
+pub(crate) fn fit_line(words: &str, size: f32, font: iced::Font, room: f32) -> String {
+    let fits = |s: &str| words_width(s, size, font, f32::INFINITY) <= room;
+    if fits(words) {
+        return words.to_owned();
+    }
+    let mut low = 0;
+    let mut high = words.chars().map(cells).sum::<usize>();
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if fits(&cut_cells(words, mid)) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    cut_cells(words, low).into_owned()
+}
+
 /// Give the label exactly the space left by its siblings. Measure it with
 /// its displayed font so that a wide letter cannot hide the ellipsis.
 fn fitted_line<'a>(words: String, size: f32, font: iced::Font, tint: Color) -> El<'a> {
@@ -2203,6 +2225,7 @@ fn sparks(
     lane_h: f32,
 ) -> Sparks {
     let mut all = Vec::new();
+    let mut hops = Vec::new();
     // New workers land in the first column for work.
     let working = project.column_of(Lane::Working).map_or(0, |c| c.id);
     for (repo, flight) in app.dives() {
@@ -2256,13 +2279,9 @@ fn sparks(
         let (Some(start), Some(slot)) = (start, slot) else {
             continue;
         };
-        all.push(Spark {
-            from: iced::Point::new(start.x + start.width / 2.0, start.y + start.height / 2.0),
-            dive: false,
-            slot,
-            flight,
-            color: hop_color(project, to, how),
-        });
+        if let Some(hop) = hop(app, project, card, start, slot, to, how, flight) {
+            hops.push(hop);
+        }
     }
     let mut cheers = Vec::new();
     for (repo, from, card, start, end) in app.cheers() {
@@ -2290,6 +2309,7 @@ fn sparks(
     }
     Sparks {
         sparks: all,
+        hops,
         cheers,
         zoom: z(1.0),
         live: app.live(),
@@ -3027,10 +3047,12 @@ fn board<'a>(
                 }
                 Item::Search => list = list.push(archive_search(app)),
                 Item::Past(card) => list = list.push(card_view(app, project, card)),
-                // A card that left: it shrinks into a spark right where it
-                // was. A moving one then flies off; a removed one fades.
+                // A card that left: a moving one folds up and flies off to
+                // its new place; a removed one shrinks away and fades.
                 Item::Gone(title, t, how) => {
                     list = list.push(gone_view(
+                        app,
+                        id,
                         title,
                         t,
                         how,
@@ -3105,7 +3127,30 @@ fn board<'a>(
         .into()
 }
 
-/// The colour of the spark on its way to column `to`.
+/// Card `card` flying from its old place `from` to `to` in column `column`:
+/// a compact copy of the card in the colour of the stage it goes to, with
+/// its title cut once for the flight (#471).
+#[allow(clippy::too_many_arguments)]
+fn hop(
+    app: &App,
+    project: &Project,
+    card: u64,
+    from: iced::Rectangle,
+    to: iced::Rectangle,
+    column: u64,
+    how: Left,
+    flight: map::Flight,
+) -> Option<Hop> {
+    Some(Hop {
+        from,
+        to,
+        flight,
+        accent: hop_color(project, column, how),
+        title: flying_title(app, card, from.width.min(to.width))?,
+    })
+}
+
+/// The colour of the stage a card on its way to column `to` goes to.
 fn hop_color(project: &Project, to: u64, how: Left) -> Color {
     match how {
         Left::Ended(outcome) => outcome_color(outcome),
@@ -3113,10 +3158,28 @@ fn hop_color(project: &Project, to: u64, how: Left) -> Color {
     }
 }
 
-/// A card that left its lane: it shrinks into a spark right where it was.
-/// A moving one then flies off; a removed one fades. `wide` is the card's
-/// width before zoom.
-fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wide: f32) -> El<'a> {
+/// The title of card `card` flying to another column, cut once to one line
+/// of a flying card `width` wide (#471).
+fn flying_title(app: &App, card: u64, width: f32) -> Option<Arc<str>> {
+    app.fly_title(card, map::fly_room(width), |title, room| {
+        fit_line(title, text_size::BODY, semibold(), room)
+    })
+}
+
+/// A card that left its lane. A moving one folds up into the compact card
+/// that then flies to its new place, drawn on top of the boards; a removed
+/// one shrinks away and fades. `wide` is the card's width before zoom.
+#[allow(clippy::too_many_arguments)]
+fn gone_view<'a>(
+    app: &App,
+    card: u64,
+    title: String,
+    t: f32,
+    how: Left,
+    tint: Color,
+    height: f32,
+    wide: f32,
+) -> El<'a> {
     // An ended card first shows its outcome in its place, then leaves.
     let outcome = match how {
         Left::Ended(outcome) => Some(outcome),
@@ -3141,6 +3204,46 @@ fn gone_view<'a>(title: String, t: f32, how: Left, tint: Color, height: f32, wid
         // The celebration is drawn on top; the place only stays open.
         Left::Shipped => 0.0,
     };
+    if matches!(how, Left::Moved | Left::Ended(_)) {
+        // It keeps the look of a card and folds up to one line of title at
+        // the top of its place, where the flying card takes over (#471).
+        let title = flying_title(app, card, wide).map_or(title, |cut| cut.to_string());
+        let outline = match outcome {
+            Some(outcome) => mix(TASK_LINE, outcome_color(outcome), 0.6 * shown),
+            None => TASK_LINE,
+        };
+        let fill = match outcome {
+            Some(outcome) => mix(crate::style::TASK, outcome_color(outcome), 0.28 * shown),
+            None => crate::style::TASK,
+        };
+        let tall = height + (map::FLY_H - height) * k;
+        let shape = container(
+            text(title)
+                .size(z(text_size::BODY))
+                .font(semibold())
+                .color(TEXT.scale_alpha(1.0 - 0.4 * shown))
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Fill)
+        .height(Length::Fixed(z(tall)))
+        .padding(iced::Padding {
+            top: z(sp::S12),
+            right: z(sp::S12),
+            bottom: 0.0,
+            left: z(sp::S12 + (map::FLY_TEXT_X - sp::S12) * k),
+        })
+        .clip(true)
+        .style(panel(
+            fill.scale_alpha(fade),
+            outline.scale_alpha(fade),
+            radius::LG,
+        ));
+        return container(shape)
+            .width(Fill)
+            .height(Length::Fixed(z(height)))
+            .clip(true)
+            .into();
+    }
     let tint = match outcome {
         Some(outcome) => mix(tint, outcome_color(outcome), shown.max(k)),
         None if how == Left::Shipped => GREEN,
@@ -3237,6 +3340,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                     // A merged card has no celebration here: it shrinks
                     // away in green.
                     Item::Gone(title, t, Left::Shipped) => list.push(gone_view(
+                        app,
+                        id,
                         title,
                         t,
                         Left::Removed,
@@ -3245,6 +3350,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                         lane.width - 2.0 * sp::S12,
                     )),
                     Item::Gone(title, t, how) => list.push(gone_view(
+                        app,
+                        id,
                         title,
                         t,
                         how,
@@ -3304,13 +3411,7 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             let (Some(start), Some(end)) = (slot(from, card), slot(to, card)) else {
                 continue;
             };
-            flying.push(Spark {
-                from: iced::Point::new(start.x + start.width / 2.0, start.y + start.height / 2.0),
-                dive: false,
-                slot: end,
-                flight,
-                color: hop_color(project, to, how),
-            });
+            flying.extend(hop(app, project, card, start, end, to, how, flight));
         }
         let mut cheers = Vec::new();
         for (repo, from, card, start, end) in app.cheers() {
@@ -3329,7 +3430,8 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             }
         }
         let effects = canvas(Sparks {
-            sparks: flying,
+            sparks: Vec::new(),
+            hops: flying,
             cheers,
             zoom: z(1.0),
             live: app.live(),
