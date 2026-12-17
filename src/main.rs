@@ -3501,15 +3501,15 @@ impl App {
                 }
                 // Some card states depend on time passing, so look again now and then.
                 if crossed(before, ticks, 60, 0) && !self.demo {
-                    let mut retired = false;
+                    let mut changed = false;
                     for project in &mut self.state.projects {
                         // A task done without a pull request leaves the board.
-                        retired |= card_tools::retire_done(project, model::now()) > 0;
+                        changed |= card_tools::retire_done(project, model::now()) > 0;
                         project.refresh_cards();
                         // A column where cards sit too long: the orchestrator hears it.
-                        retired |= column_time::watch(project, model::now());
+                        changed |= column_time::watch(project, model::now());
                     }
-                    if retired {
+                    if changed {
                         self.save();
                     }
                 }
