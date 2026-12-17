@@ -17,6 +17,7 @@ use crate::model::{Agent, Role, Who};
 use crate::paste::{self, PastedImage};
 use crate::question;
 use crate::style::{BG, CARD, LINE, MUTED, ORANGE, RED, SMALL, TEXT, VIOLET, ghost, panel, solid};
+use crate::style::{INK, alpha, icon_size, radius, sp, text_size};
 use crate::ui::{El, labeled};
 use crate::{App, HeldAct, Message};
 
@@ -139,7 +140,7 @@ fn is_reply_key(press: &KeyPress) -> bool {
 /// button to remove it.
 fn chips<'a>(images: &'a [PastedImage]) -> El<'a> {
     let chips = Row::with_children(images.iter().enumerate().map(|(index, pasted)| {
-        let remove = button(center(icon(Icon::Close, 12.0, MUTED)))
+        let remove = button(center(icon(Icon::Close, icon_size::XS, MUTED)))
             .width(20)
             .height(20)
             .padding(0)
@@ -148,24 +149,26 @@ fn chips<'a>(images: &'a [PastedImage]) -> El<'a> {
         container(
             row![
                 image(pasted.thumb.clone()).width(36).height(36),
-                text(paste::label(index + 1, pasted)).size(12).color(TEXT),
+                text(paste::label(index + 1, pasted))
+                    .size(text_size::CAPTION)
+                    .color(TEXT),
                 remove,
             ]
-            .spacing(7)
+            .spacing(sp::S8)
             .align_y(Center),
         )
-        .padding([3, 6])
-        .style(panel(CARD, LINE, 8.0))
+        .padding([sp::S4, sp::S6])
+        .style(panel(CARD, LINE, radius::MD))
         .into()
     }))
-    .spacing(6);
+    .spacing(sp::S6);
     chips.wrap().into()
 }
 
 /// The quoted words above the message box: a bar, the start of the words, and
 /// a button to remove them.
 fn quote_chip<'a>(words: &str) -> El<'a> {
-    let remove = button(center(icon(Icon::Close, 12.0, MUTED)))
+    let remove = button(center(icon(Icon::Close, icon_size::XS, MUTED)))
         .width(20)
         .height(20)
         .padding(0)
@@ -176,21 +179,21 @@ fn quote_chip<'a>(words: &str) -> El<'a> {
         row![
             super::message::bar(),
             text(super::message::excerpt(words))
-                .size(12)
+                .size(text_size::CAPTION)
                 .color(MUTED)
                 .width(Fill)
                 .shaping(text::Shaping::Advanced),
             text(if cut { "cut when sent" } else { "" })
-                .size(11)
+                .size(text_size::CAPTION)
                 .color(ORANGE),
             remove,
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .height(iced::Shrink)
         .align_y(Center),
     )
-    .padding([3, 6])
-    .style(panel(CARD, LINE, 8.0))
+    .padding([sp::S4, sp::S6])
+    .style(panel(CARD, LINE, radius::MD))
     .into()
 }
 
@@ -198,11 +201,11 @@ fn quote_chip<'a>(words: &str) -> El<'a> {
 /// after a failed turn they wait and one Resume sends them all.
 fn held<'a>(agent: &'a Agent) -> El<'a> {
     let failed = !agent.error.is_empty();
-    let mut cards = column![].spacing(6);
+    let mut cards = column![].spacing(sp::S6);
     for held in &agent.held {
         let act = |label: &'static str, what| {
-            button(text(label).size(12).color(MUTED))
-                .padding([3, 8])
+            button(text(label).size(text_size::CAPTION).color(MUTED))
+                .padding([sp::S4, sp::S8])
                 .style(ghost(true))
                 .on_press(Message::Held(agent.id, held.id, what))
         };
@@ -214,7 +217,8 @@ fn held<'a>(agent: &'a Agent) -> El<'a> {
             (None, None) => String::new(),
         };
         let count = held.images.len();
-        let mut line = row![text(preview).size(13).color(TEXT).width(Fill)].spacing(6);
+        let mut line =
+            row![text(preview).size(text_size::LABEL).color(TEXT).width(Fill)].spacing(sp::S6);
         if count > 0 {
             let note = if count == 1 {
                 "1 image".to_owned()
@@ -228,11 +232,11 @@ fn held<'a>(agent: &'a Agent) -> El<'a> {
                 line.push(act("Send now", HeldAct::Steer))
                     .push(act("Edit", HeldAct::Edit))
                     .push(act("Delete", HeldAct::Delete))
-                    .spacing(4)
+                    .spacing(sp::S4)
                     .align_y(Center),
             )
-            .padding([4, 10])
-            .style(panel(CARD, LINE, 8.0)),
+            .padding(sp::BUTTON_SM)
+            .style(panel(CARD, LINE, radius::MD)),
         );
     }
     if !agent.busy {
@@ -249,8 +253,8 @@ fn held<'a>(agent: &'a Agent) -> El<'a> {
                 .size(SMALL)
                 .color(ORANGE),
                 space::horizontal(),
-                button(text("Resume").size(12))
-                    .padding([3, 10])
+                button(text("Resume").size(text_size::CAPTION))
+                    .padding(sp::BUTTON_SM)
                     .style(ghost(true))
                     .on_press(Message::Held(agent.id, first, HeldAct::Resume)),
             ]
@@ -280,13 +284,13 @@ fn mention_picker<'a>(app: &'a App, is_chief: bool) -> El<'a> {
     let buttons = cards.into_iter().map(|(_, title)| {
         let title = crate::card_design::clean(&title);
         let chosen = format!("{before}@{title} ");
-        button(text(crate::ui::cut_title(&title, 36).into_owned()).size(12))
-            .padding([5, 10])
+        button(text(crate::ui::cut_title(&title, 36).into_owned()).size(text_size::CAPTION))
+            .padding(sp::BUTTON_SM)
             .style(ghost(true))
             .on_press(Message::Input(chosen))
             .into()
     });
-    Row::with_children(buttons).spacing(6).wrap().into()
+    Row::with_children(buttons).spacing(sp::S6).wrap().into()
 }
 
 /// What the empty box suggests: the agent's own `suggest`, shown in the
@@ -336,8 +340,8 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
                 at_edge(&app.editor, older) && recall(agent, &app.input, older).is_some()
             })
         })
-        .padding(4)
-        .size(14)
+        .padding(sp::S4)
+        .size(text_size::BODY)
         .style(|theme, status| {
             let mut look = iced::widget::text_editor::default(theme, status);
             look.background = iced::Background::Color(Color::TRANSPARENT);
@@ -360,12 +364,12 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         (crate::words::BUSY_KEYS.to_owned(), MUTED)
     };
     let mut buttons = row![text(tips).size(SMALL).color(ink), space::horizontal()]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center);
     if agent.busy {
         buttons = buttons.push(
             button(labeled(Icon::Stop, "Stop", RED))
-                .padding([6, 10])
+                .padding([sp::S6, sp::S10])
                 .style(ghost(true))
                 .on_press(Message::Stop(agent.id)),
         );
@@ -374,8 +378,8 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
     buttons = buttons.push(
         button(center(icon(
             Icon::Send,
-            15.0,
-            if can_send { Color::BLACK } else { MUTED },
+            icon_size::MD,
+            if can_send { INK } else { MUTED },
         )))
         .width(34)
         .height(34)
@@ -384,8 +388,8 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         .on_press_maybe(can_send.then_some(Message::Send)),
     );
     if agent.busy && can_send {
-        let queue = button(text("Queue").size(12))
-            .padding([6, 10])
+        let queue = button(text("Queue").size(text_size::CAPTION))
+            .padding([sp::S6, sp::S10])
             .style(ghost(true))
             .on_press(Message::Hold);
         buttons = buttons.push(
@@ -393,17 +397,17 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
                 queue,
                 container(
                     text("Hold it until the agent is done (Ctrl+Enter)")
-                        .size(12)
+                        .size(text_size::CAPTION)
                         .color(TEXT),
                 )
-                .padding([5, 9])
-                .style(panel(CARD, LINE, 8.0)),
+                .padding(sp::BUTTON_SM)
+                .style(panel(CARD, LINE, radius::MD)),
                 iced::widget::tooltip::Position::Top,
             )
-            .gap(6),
+            .gap(sp::S6),
         );
     }
-    let mut writing = column![].spacing(8);
+    let mut writing = column![].spacing(sp::S8);
     if let Some(words) = app.quote_here() {
         writing = writing.push(quote_chip(words));
     }
@@ -411,7 +415,7 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
         writing = writing.push(chips(&app.images));
     }
     let edge = if can_send {
-        VIOLET.scale_alpha(0.6)
+        VIOLET.scale_alpha(alpha::BAR)
     } else {
         LINE
     };
@@ -421,10 +425,10 @@ pub fn view<'a>(app: &'a App, agent: &'a Agent) -> El<'a> {
             .push(buttons),
     )
     .width(Fill)
-    .padding(10)
-    .style(panel(BG, edge, 14.0));
+    .padding(sp::S10)
+    .style(panel(BG, edge, radius::LG));
     let picker = mention_picker(app, is_chief);
-    let mut all = column![].spacing(10);
+    let mut all = column![].spacing(sp::S10);
     if !agent.held.is_empty() {
         all = all.push(held(agent));
     }

@@ -12,7 +12,7 @@ use iced::{Border, Element, Event, Length, Padding, Rectangle, Renderer, Size, T
 use iced::{keyboard, widget};
 
 use crate::Message;
-use crate::style::VIOLET;
+use crate::style::{VIOLET, radius, sp};
 
 pub const COMPOSER: &str = "chat-composer";
 
@@ -171,11 +171,12 @@ impl iced::advanced::Widget<Message, Theme, Renderer> for Focus<'_> {
         if tree.state.downcast_ref::<State>().focused {
             renderer.fill_quad(
                 renderer::Quad {
-                    bounds: layout.bounds().expand(2.0),
+                    bounds: layout.bounds().expand(sp::S2),
                     border: Border {
                         color: VIOLET,
-                        width: 2.0,
-                        radius: 10.0.into(),
+                        width: sp::S2,
+                        // The ring sits outside the button, so its corner is wider by the gap.
+                        radius: (radius::MD + sp::S2).into(),
                     },
                     ..renderer::Quad::default()
                 },

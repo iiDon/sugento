@@ -8,6 +8,7 @@ use crate::Message;
 use crate::digest::{Digest, Mark};
 use crate::icons::{Icon, icon};
 use crate::model::Project;
+use crate::style::alpha;
 use crate::style::{
     BLUE, GREEN, LANE, MUTED, ORANGE, RED, TEXT, bold, ghost, icon_size, mix, panel, radius, sp,
     text_size,
@@ -91,7 +92,7 @@ fn card<'a>(title: &'a str, digest: &Digest, report: bool) -> El<'a> {
             .padding(sp::S12)
             .style(panel(
                 mix(LANE, GREEN, 0.05),
-                GREEN.scale_alpha(0.3),
+                GREEN.scale_alpha(alpha::EDGE),
                 radius::LG,
             )),
     )

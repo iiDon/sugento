@@ -21,6 +21,7 @@ use crate::model::{Agent, AgentId, Entry, MailId, Project, Role, Who};
 use crate::question;
 use crate::status::State as Status;
 use crate::style::{BLUE, CARD, GREEN, MUTED, TEXT, VIOLET, mix, panel, solid, sp};
+use crate::style::{alpha, icon_size, radius, text_size};
 use crate::ui::{
     El, PAD, byline, ghost, labeled, offset, question_card, rich, status_color, typing, update_card,
 };
@@ -353,7 +354,7 @@ pub fn extras<'a>(
         if !live.is_empty() {
             below.push(
                 column![byline(Icon::Cpu, speaker.to_owned(), GREEN), rich(live)]
-                    .spacing(6)
+                    .spacing(sp::S6)
                     .into(),
             );
         }
@@ -365,18 +366,23 @@ pub fn extras<'a>(
             agent.activity.clone()
         };
         below.push(
-            row![typing(app, BLUE), text(doing).size(12).color(BLUE)]
-                .spacing(9)
-                .align_y(Center)
-                .into(),
+            row![
+                typing(app, BLUE),
+                text(doing).size(text_size::CAPTION).color(BLUE)
+            ]
+            .spacing(sp::S10)
+            .align_y(Center)
+            .into(),
         );
     } else if waits_for_a_slot(agent) {
         below.push(
             row![
-                icon(Icon::Clock, 13.0, MUTED),
-                text("Waiting for a free worker slot").size(12).color(MUTED)
+                icon(Icon::Clock, icon_size::SM, MUTED),
+                text("Waiting for a free worker slot")
+                    .size(text_size::CAPTION)
+                    .color(MUTED)
             ]
-            .spacing(8)
+            .spacing(sp::S8)
             .align_y(Center)
             .into(),
         );
@@ -385,14 +391,14 @@ pub fn extras<'a>(
         below.push(
             column![
                 text(status.text(offset()))
-                    .size(12)
+                    .size(text_size::CAPTION)
                     .color(status_color(status)),
                 button(labeled(Icon::Refresh, "Retry", BLUE))
-                    .padding([6, 10])
+                    .padding([sp::S6, sp::S10])
                     .style(ghost(true))
                     .on_press(Message::Retry(agent.id)),
             ]
-            .spacing(8)
+            .spacing(sp::S8)
             .into(),
         );
     }
@@ -822,13 +828,13 @@ pub fn log<'a>(
         }
         let key = list.keys[at];
         let tint = if jumping == Some(key) {
-            BLUE.scale_alpha(0.16)
+            BLUE.scale_alpha(alpha::TINT)
         } else {
             Color::TRANSPARENT
         };
         let flash = container(build(at))
             .width(Fill)
-            .style(panel(tint, tint, 12.0));
+            .style(panel(tint, tint, radius::LG));
         measured(key, flash.into())
     });
     let mut column = Column::new()
@@ -851,19 +857,19 @@ pub fn log<'a>(
     let over: El<'a> = if view.from_end > AWAY {
         let back = button(
             row![
-                icon(Icon::Down, 13.0, TEXT),
-                text("Jump to latest").size(12).color(TEXT)
+                icon(Icon::Down, icon_size::SM, TEXT),
+                text("Jump to latest").size(text_size::CAPTION).color(TEXT)
             ]
-            .spacing(6)
+            .spacing(sp::S6)
             .align_y(Center),
         )
-        .padding([6, 12])
+        .padding([sp::S6, sp::S12])
         .style(solid(mix(CARD, VIOLET, 0.4)))
         .on_press(Message::Chat(Event::Latest));
         container(back)
             .center_x(Fill)
             .align_bottom(Fill)
-            .padding(10)
+            .padding(sp::S10)
             .into()
     } else {
         Space::new().into()

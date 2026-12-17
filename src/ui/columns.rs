@@ -396,15 +396,13 @@ fn arrow<'a>(left: bool, to: f32) -> El<'a> {
         .height(34)
         .padding(0)
         .style(|_, status| button::Style {
-            background: Some(iced::Background::Color(mix(
-                CARD,
-                Color::WHITE,
+            background: Some(iced::Background::Color(
                 if matches!(status, button::Status::Hovered) {
-                    0.1
+                    CARD_HOVER
                 } else {
-                    0.0
+                    CARD
                 },
-            ))),
+            )),
             border: iced::Border {
                 color: LINE,
                 width: sp::HAIR,

@@ -9,7 +9,9 @@ use crate::Message;
 use crate::icons::{Icon, icon};
 use crate::model::Entry;
 use crate::status_card::{HEADLINE, Mark, Report, TITLE, short};
-use crate::style::{BLUE, GREEN, LANE, MUTED, ORANGE, RED, TEXT, bold, ghost, mix, panel};
+use crate::style::{
+    BLUE, GREEN, MUTED, ORANGE, RED, TEXT, bold, ghost, icon_size, note_box, sp, text_size,
+};
 
 fn look(mark: Mark) -> (Icon, Color) {
     match mark {
@@ -45,42 +47,42 @@ pub fn view<'a>(
             copy_button(&entry.text),
         ]
         .align_y(Center),
-        words(short(&report.headline, HEADLINE).0, 14.0, TEXT)
+        words(short(&report.headline, HEADLINE).0, text_size::BODY, TEXT)
             .width(Fill)
             .font(bold()),
     ]
-    .spacing(7);
+    .spacing(sp::S8);
     let lines = Column::with_children(report.items.iter().map(|line| {
         let (which, color) = look(line.state);
         let mut one = row![
-            icon(which, 13.0, color),
-            words(short(&line.title, TITLE).0, 12.0, TEXT).width(Fill),
+            icon(which, icon_size::SM, color),
+            words(short(&line.title, TITLE).0, text_size::CAPTION, TEXT).width(Fill),
         ]
-        .spacing(8)
+        .spacing(sp::S8)
         .align_y(Center);
         if !line.link.is_empty() {
-            one = one.push(words(line.link.clone(), 12.0, MUTED));
+            one = one.push(words(line.link.clone(), text_size::CAPTION, MUTED));
         }
         one.into()
     }))
-    .spacing(5);
+    .spacing(sp::S6);
     all = all.push(lines);
     let details = report.details();
     if !details.is_empty() {
         let label = if open { "Hide details" } else { "Details" };
         all = all.push(
-            button(text(label).size(12))
-                .padding([3, 9])
+            button(text(label).size(text_size::CAPTION))
+                .padding(sp::BUTTON_SM)
                 .style(ghost(true))
                 .on_press(toggle),
         );
         if open {
-            all = all.push(words(details.join("\n"), 12.0, MUTED));
+            all = all.push(words(details.join("\n"), text_size::CAPTION, MUTED));
         }
     }
     container(all)
         .width(Fill)
-        .padding(12)
-        .style(panel(mix(LANE, tint, 0.05), tint.scale_alpha(0.3), 12.0))
+        .padding(sp::S12)
+        .style(note_box(tint))
         .into()
 }

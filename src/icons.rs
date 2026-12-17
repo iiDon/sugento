@@ -10,7 +10,7 @@ use iced::{Color, Element, Point, Rectangle, Renderer, Size, Theme, Vector, mous
 
 use crate::map::{MIN_SCALE, MIN_TEXT};
 use crate::model::Provider;
-use crate::style::{BG, BLUE, CLAUDE, INK, TEXT, bold, panel};
+use crate::style::{BG, BLUE, CLAUDE, INK, TEXT, bold, mark, panel};
 use crate::words;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,10 +205,10 @@ pub fn provider_mark<'a, Message: 'a>(provider: Provider, size: f32) -> Element<
     match brand(provider) {
         Brand::OpenAi => canvas(Blossom).width(size).height(size).into(),
         Brand::Initial(initial, tint) => {
-            container(text(initial).size(size * 0.65).font(bold()).color(INK))
+            container(text(initial).size(size * mark::INK).font(bold()).color(INK))
                 .center_x(size)
                 .center_y(size)
-                .style(panel(tint, tint, size * 0.28))
+                .style(panel(tint, tint, size * mark::CORNER))
                 .into()
         }
     }
@@ -233,7 +233,7 @@ pub fn draw_provider_mark(frame: &mut Frame, provider: Provider, at: Point, size
             frame.fill_text(canvas::Text {
                 content: initial.to_owned(),
                 position: at,
-                color: Color::BLACK.scale_alpha(fade),
+                color: INK.scale_alpha(fade),
                 size: (size * 1.15).max(MIN_TEXT / MIN_SCALE).into(),
                 font: bold(),
                 align_x: iced::alignment::Horizontal::Center.into(),
@@ -358,11 +358,11 @@ mod tests {
         // Model chips (card pill, chat header, team popup, Settings Team
         // page) and the model picker's tool rows.
         let ui = file("ui.rs");
-        assert!(ui.contains("row![provider_mark(spec.provider, size * 1.25), name]"));
+        assert!(ui.contains("row![provider_mark(spec.provider, size * mark::CHIP), name]"));
         assert!(ui.contains("container(model_chip(&agent.spec, z(SMALL)))"));
         assert!(ui.contains("model_chip(&agent.spec, text_size::CAPTION)"));
         assert!(ui.contains("container(model_chip(spec, text_size::LABEL))"));
-        assert!(ui.contains("provider_mark(*provider, 18.0)"));
+        assert!(ui.contains("provider_mark(*provider, mark::PICKER)"));
         // The map circles' corner badge.
         assert_eq!(ui.matches("mark: Some(agent.spec.provider)").count(), 2);
         assert!(file("map.rs").contains("crate::icons::draw_provider_mark(frame, provider"));

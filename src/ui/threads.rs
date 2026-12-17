@@ -10,7 +10,7 @@ use iced::widget::{Row, container, row, text};
 use super::{El, dot, status_color};
 use crate::model::{Agent, Project, Thread};
 use crate::status;
-use crate::style::{MUTED, ORANGE, TEXT, bold, nav, panel};
+use crate::style::{MUTED, ORANGE, TEXT, alpha, bold, nav, panel, radius, sp, text_size};
 use crate::{App, Message};
 
 /// One line of the list.
@@ -79,7 +79,7 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
     if app.state.old_chat {
         return iced::widget::Space::new().into();
     }
-    let mut list = Row::new().spacing(6);
+    let mut list = Row::new().spacing(sp::S6);
     for line in lines(project, chief, app.open_thread()) {
         let tint = match line.thread {
             Thread::General => MUTED,
@@ -89,58 +89,66 @@ pub fn view<'a>(app: &'a App, project: &'a Project, chief: &'a Agent) -> El<'a> 
                 .find(|c| c.id == id)
                 .map_or(MUTED, |c| status_color(&status::of_card(project, c))),
         };
-        let mut label = Row::new().spacing(7).align_y(Center).push(dot(tint));
-        let title = text(super::cut_title(&line.title, 24).into_owned()).size(12);
+        let mut label = Row::new().spacing(sp::S8).align_y(Center).push(dot(tint));
+        let title = text(super::cut_title(&line.title, 24).into_owned()).size(text_size::CAPTION);
         label = label.push(if line.needs_you {
             title.font(bold()).color(ORANGE)
         } else {
             title.color(TEXT)
         });
         if line.needs_you {
-            label = label.push(text("Needs you").size(11).color(ORANGE));
+            label = label.push(text("Needs you").size(text_size::CAPTION).color(ORANGE));
         }
         if line.unread > 0 {
             label = label.push(
-                container(text(line.unread.to_string()).size(11).font(bold()))
-                    .padding([1, 6])
-                    .style(panel(
-                        ORANGE.scale_alpha(0.25),
-                        ORANGE.scale_alpha(0.5),
-                        8.0,
-                    )),
+                container(
+                    text(line.unread.to_string())
+                        .size(text_size::CAPTION)
+                        .font(bold()),
+                )
+                .padding(sp::CHIP)
+                .style(panel(
+                    ORANGE.scale_alpha(alpha::FILL),
+                    ORANGE.scale_alpha(alpha::STRONG),
+                    radius::ROUND,
+                )),
             );
         }
         list = list.push(
             button(row![label])
-                .padding([5, 10])
+                .padding(sp::BUTTON_SM)
                 .style(nav(line.thread == app.open_thread()))
                 .on_press(Message::OpenThread(line.thread)),
         );
     }
-    let mut all = iced::widget::Column::new().spacing(6).push(list.wrap());
+    let mut all = iced::widget::Column::new()
+        .spacing(sp::S6)
+        .push(list.wrap());
     // "Move to card...": pick where the message goes.
     if let Some(entry) = app.moving {
         let mut pick = Row::new()
-            .spacing(6)
+            .spacing(sp::S6)
             .align_y(Center)
-            .push(text("Move to:").size(12).color(MUTED));
+            .push(text("Move to:").size(text_size::CAPTION).color(MUTED));
         for card in project.cards.iter().filter(|c| !c.is_over()).take(8) {
             pick = pick.push(
-                button(text(super::cut_title(&card.title, 24).into_owned()).size(12))
-                    .padding([5, 10])
-                    .style(nav(false))
-                    .on_press(Message::MoveTalk(entry, card.id)),
+                button(
+                    text(super::cut_title(&card.title, 24).into_owned()).size(text_size::CAPTION),
+                )
+                .padding(sp::BUTTON_SM)
+                .style(nav(false))
+                .on_press(Message::MoveTalk(entry, card.id)),
             );
         }
         pick = pick.push(
-            button(text("Cancel").size(12).color(MUTED))
-                .padding([5, 10])
+            button(text("Cancel").size(text_size::CAPTION).color(MUTED))
+                .padding(sp::BUTTON_SM)
                 .style(nav(false))
                 .on_press(Message::MovePick(None)),
         );
         all = all.push(pick.wrap());
     }
-    container(all).padding([8, 14]).into()
+    container(all).padding([sp::S8, sp::S14]).into()
 }
 
 #[cfg(test)]

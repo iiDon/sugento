@@ -16,6 +16,7 @@ use super::markdown::{self, Block, Line, Mark, Tone};
 use super::row::Id;
 use crate::Message;
 use crate::style::{BG, BLUE, LINE, MUTED, TEXT, VIOLET, bold, line, mix, panel};
+use crate::style::{alpha, radius, sp, text_size};
 use crate::table::Align;
 use crate::ui::{El, copy_button, grid, natural_widths, words_width};
 
@@ -178,7 +179,7 @@ impl Texts {
             .iter()
             .enumerate()
             .map(|(at, part)| block(key, at, part, ink));
-        Column::with_children(blocks).spacing(8).into()
+        Column::with_children(blocks).spacing(sp::S8).into()
     }
 }
 
@@ -194,7 +195,7 @@ pub struct Ink {
 impl Default for Ink {
     fn default() -> Self {
         Self {
-            size: 13.0,
+            size: text_size::LABEL,
             color: TEXT,
             font: Font::DEFAULT,
             line_height: 1.45,
@@ -288,7 +289,7 @@ fn selectable<'a>(
             look.background = Background::Color(Color::TRANSPARENT);
             look.border = Border::default();
             look.value = ink.color;
-            look.selection = BLUE.scale_alpha(0.4);
+            look.selection = crate::style::CHAT_SELECTION;
             look
         })
 }
@@ -320,11 +321,15 @@ fn block<'a>(key: u64, at: usize, part: &'a Part, ink: Ink) -> El<'a> {
             container(
                 container(selectable(key, at, 0, &part.editors[0], ink))
                     .width(Fill)
-                    .padding([2, 10])
+                    .padding([sp::S2, sp::S10])
                     .style(panel(BG, BG, 0.0)),
             )
-            .padding(Padding::ZERO.left(3))
-            .style(panel(VIOLET.scale_alpha(0.7), Color::TRANSPARENT, 2.0))
+            .padding(Padding::ZERO.left(sp::S4))
+            .style(panel(
+                VIOLET.scale_alpha(alpha::BAR),
+                Color::TRANSPARENT,
+                radius::XS,
+            ))
             .into()
         }
         Block::Code(language, code) => {
@@ -334,24 +339,24 @@ fn block<'a>(key: u64, at: usize, part: &'a Part, ink: Ink) -> El<'a> {
                 language
             };
             let head = row![
-                text(name).size(11).color(MUTED).width(Fill),
+                text(name).size(text_size::CAPTION).color(MUTED).width(Fill),
                 copy_button(code)
             ]
             .align_y(iced::Center);
             let ink = Ink {
-                size: 12.0,
+                size: text_size::CAPTION,
                 color: mix(VIOLET, TEXT, 0.6),
                 font: Font::MONOSPACE,
                 line_height: 1.3,
             };
             container(column![
-                container(head).padding([2, 8]),
+                container(head).padding(sp::CHIP),
                 rule::horizontal(1).style(line),
-                container(selectable(key, at, 0, &part.editors[0], ink)).padding(10),
+                container(selectable(key, at, 0, &part.editors[0], ink)).padding(sp::S10),
             ])
             .width(Fill)
-            .padding(1)
-            .style(panel(BG, LINE, 8.0))
+            .padding(sp::HAIR)
+            .style(panel(BG, LINE, radius::MD))
             .into()
         }
         Block::Table(align, rows) => table(key, at, align, rows, &part.editors, ink),

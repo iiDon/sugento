@@ -24,8 +24,8 @@ use crate::icons::{Icon, icon, provider_mark};
 use crate::model::{AgentId, Card, Kind, Project, Provider, Role};
 use crate::shortcuts::{Shortcut, modifier};
 use crate::style::{
-    CARD, GREEN, LINE, MUTED, ORANGE, RED, SHADE, TEXT, TEXT_2, VIOLET, icon_size, input, line,
-    nav, panel, radius, semibold, sheet, sp, text_size, wash,
+    CARD, GREEN, LINE, MUTED, ORANGE, RED, TEXT, TEXT_2, VIOLET, alpha, icon_size, input, line,
+    mark, nav, panel, radius, semibold, sheet, sp, text_size, wash,
 };
 use crate::{App, Message, Side, digest, question, status, words};
 
@@ -1014,14 +1014,14 @@ fn result<'a>(palette: &'a Palette, at: usize, item: &'a Item) -> Element<'a, Me
     let mark = container(icon(item.icon, icon_size::MD, item.tint))
         .center_x(sp::S28)
         .center_y(sp::S28)
-        .style(wash(item.tint, 0.14, radius::SM));
+        .style(wash(item.tint, alpha::TINT, radius::SM));
     let detail = text(&item.detail)
         .size(text_size::CAPTION)
         .color(MUTED)
         .wrapping(Wrapping::None);
     // An agent's model comes with its tool's mark, as on cards and chats.
     let detail: Element<'a, Message> = match item.tool {
-        Some(tool) => row![provider_mark(tool, text_size::CAPTION + 3.0), detail]
+        Some(tool) => row![provider_mark(tool, text_size::CAPTION * mark::CHIP), detail]
             .spacing(sp::S6)
             .align_y(Center)
             .into(),
@@ -1123,7 +1123,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ])
     .width(WIDTH)
     .style(sheet(VIOLET));
-    let shade = Color::from_rgba(0.0, 0.0, 0.0, SHADE);
+    let shade = crate::style::shade(1.0);
     let layer = container(opaque(card))
         .width(Fill)
         .height(Fill)

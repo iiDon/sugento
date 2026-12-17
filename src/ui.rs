@@ -30,10 +30,13 @@ use crate::style::{
     card, column_color, ghost, input, line, mix, nav, panel, solid,
 };
 use crate::style::{
-    CARD_HOVER, CLAUDE, CONTROL_H, INK, SHADE, TASK_LINE, TEXT_2, icon_size, radius, semibold,
-    sheet, soft, soft_line, sp, text_size, wash,
+    BROWN, CHOSEN_INK, GREY, LIGHT, TEAL, alpha, choice, mark, note_box, shade, switch_knob,
+    switch_track, well,
 };
-use crate::style::{CHOSEN_INK, choice, switch_knob, switch_track};
+use crate::style::{
+    CARD_HOVER, CLAUDE, CONTROL_H, INK, TASK_LINE, TEXT_2, icon_size, radius, semibold, sheet,
+    soft, soft_line, sp, text_size, wash,
+};
 use crate::table::{self, Align};
 use crate::words;
 use crate::{App, BOARD, Form, Message, Page, Row as Setting, SHRINK, Saved, Settings, Side};
@@ -221,7 +224,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
         container(icon(Icon::Cpu, icon_size::LG, tint))
             .center_x(AVATAR)
             .center_y(AVATAR)
-            .style(wash(tint, 0.16, radius::LG)),
+            .style(wash(tint, alpha::TINT, radius::LG)),
         column![
             row![text(title).size(text_size::HEADING).font(bold()), state]
                 .spacing(sp::S10)
@@ -375,7 +378,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
             )
             .width(Fill)
             .padding(sp::S12)
-            .style(wash(ink, 0.07, radius::MD)),
+            .style(wash(ink, alpha::WASH, radius::MD)),
         );
     }
 
@@ -432,7 +435,7 @@ fn agent_popup<'a>(app: &'a App, project: &'a Project, agent: &'a Agent, progres
         top: (1.0 - progress) * 56.0,
         ..Padding::ZERO
     };
-    let shade = Color::from_rgba(0.0, 0.0, 0.0, SHADE * progress);
+    let shade = shade(progress);
     opaque(
         mouse_area(
             center(container(opaque(sheet)).padding(rise).center_y(Fill))
@@ -506,8 +509,8 @@ fn update_card<'a>(app: &'a App, release: &'a crate::update::Release) -> El<'a> 
         .width(Fill)
         .padding(sp::S12)
         .style(panel(
-            GREEN.scale_alpha(0.07),
-            GREEN.scale_alpha(0.35),
+            GREEN.scale_alpha(alpha::WASH),
+            GREEN.scale_alpha(alpha::EDGE),
             radius::LG,
         ))
         .into()
@@ -551,11 +554,7 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
             .width(Fill)
             .padding(sp::BUTTON)
             .clip(true)
-            .style(panel(
-                BG.scale_alpha(0.45),
-                LINE.scale_alpha(0.6),
-                radius::LG,
-            ))
+            .style(well)
             .into();
     }
     let mut list = column![
@@ -638,11 +637,7 @@ fn usage_card<'a>(app: &'a App, folded: bool) -> El<'a> {
     container(list)
         .width(Fill)
         .padding(sp::S12)
-        .style(panel(
-            BG.scale_alpha(0.45),
-            LINE.scale_alpha(0.6),
-            radius::LG,
-        ))
+        .style(well)
         .into()
 }
 
@@ -667,7 +662,7 @@ const RAIL_BUTTON: f32 = 40.0;
 /// needs you) and the settings.
 fn sidebar_rail(app: &App) -> El<'_> {
     let open = tip_at(
-        button(center(logo(24.0)))
+        button(center(logo(icon_size::XL)))
             .width(RAIL_BUTTON)
             .height(RAIL_BUTTON)
             .padding(0)
@@ -916,7 +911,7 @@ fn labeled<'a>(which: Icon, label: &'a str, tint: Color) -> Row<'a, Message> {
 fn pill<'a>(label: String, color: Color) -> El<'a> {
     container(text(label).size(SMALL).font(semibold()).color(color))
         .padding(sp::CHIP)
-        .style(wash(color, 0.16, radius::ROUND))
+        .style(wash(color, alpha::TINT, radius::ROUND))
         .into()
 }
 
@@ -999,7 +994,7 @@ fn project_list(app: &App) -> El<'_> {
             .center_y(30)
             .style(panel(
                 crate::style::project_tile(active),
-                tint.scale_alpha(0.4),
+                tint.scale_alpha(alpha::STRONG),
                 radius::MD,
             ));
         let repos = project.repos.len();
@@ -1096,8 +1091,8 @@ fn project_list(app: &App) -> El<'_> {
                     .center_x(sp::S16)
                     .center_y(sp::S16)
                     .style(panel(
-                        state.scale_alpha(0.16),
-                        state.scale_alpha(0.4),
+                        state.scale_alpha(alpha::TINT),
+                        state.scale_alpha(alpha::STRONG),
                         radius::MD
                     )),
                 fitted_line(
@@ -1163,11 +1158,7 @@ fn project_list(app: &App) -> El<'_> {
                     bottom: sp::S6,
                     ..Padding::ZERO
                 })
-                .style(panel(
-                    BG.scale_alpha(0.45),
-                    LINE.scale_alpha(0.6),
-                    radius::LG,
-                )),
+                .style(well),
         );
     }
     list = list.push(
@@ -1221,8 +1212,8 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
             )
             .padding(sp::S12)
             .style(panel(
-                VIOLET.scale_alpha(0.07),
-                VIOLET.scale_alpha(0.3),
+                VIOLET.scale_alpha(alpha::WASH),
+                VIOLET.scale_alpha(alpha::EDGE),
                 radius::LG,
             )),
         );
@@ -1256,8 +1247,8 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
             .width(Fill)
             .padding([sp::S8, sp::S10])
             .style(panel(
-                ORANGE.scale_alpha(0.08),
-                ORANGE.scale_alpha(0.3),
+                ORANGE.scale_alpha(alpha::WASH),
+                ORANGE.scale_alpha(alpha::EDGE),
                 radius::MD,
             )),
         );
@@ -1268,8 +1259,8 @@ fn sidebar_cards(app: &App, fold_usage: bool) -> Column<'_, Message> {
                 .width(Fill)
                 .padding([sp::S8, sp::S10])
                 .style(panel(
-                    ORANGE.scale_alpha(0.08),
-                    ORANGE.scale_alpha(0.3),
+                    ORANGE.scale_alpha(alpha::WASH),
+                    ORANGE.scale_alpha(alpha::EDGE),
                     radius::MD,
                 )),
         );
@@ -1346,8 +1337,8 @@ fn ask_card<'a>(
         .width(Fill)
         .padding(sp::S12)
         .style(panel(
-            VIOLET.scale_alpha(0.07),
-            VIOLET.scale_alpha(0.3),
+            VIOLET.scale_alpha(alpha::WASH),
+            VIOLET.scale_alpha(alpha::EDGE),
             radius::LG,
         ))
         .into()
@@ -1473,7 +1464,7 @@ fn cards_height(app: &App) -> (f32, f32) {
 
 fn sidebar(app: &App) -> El<'_> {
     let brand = row![
-        logo(24.0),
+        logo(icon_size::XL),
         text("Sugento").size(text_size::SUBHEAD).font(bold())
     ]
     .spacing(sp::S10)
@@ -1542,7 +1533,7 @@ fn welcome(app: &App) -> El<'_> {
             ToolState::Checking => MUTED,
             ToolState::SignedOut => ORANGE,
             ToolState::Missing if tool.required => RED,
-            ToolState::Missing => MUTED.scale_alpha(0.5),
+            ToolState::Missing => crate::style::EDGE,
         };
         container(
             row![
@@ -1571,7 +1562,7 @@ fn welcome(app: &App) -> El<'_> {
             .color(ORANGE)
     };
     let content = column![
-        logo(56.0),
+        logo(icon_size::HERO),
         text("One chat. A whole team of agents.")
             .size(text_size::DISPLAY)
             .font(bold()),
@@ -1806,9 +1797,9 @@ fn accent_color(accent: card_design::Accent) -> Color {
         Accent::Blue => BLUE,
         Accent::Violet => VIOLET,
         Accent::Pink => PINK,
-        Accent::Teal => Color::from_rgb(0.18, 0.78, 0.78),
-        Accent::Grey => Color::from_rgb(0.62, 0.64, 0.68),
-        Accent::Brown => Color::from_rgb(0.70, 0.52, 0.38),
+        Accent::Teal => TEAL,
+        Accent::Grey => GREY,
+        Accent::Brown => BROWN,
     }
 }
 
@@ -1897,7 +1888,7 @@ fn life_line<'a>(project: &'a Project, item: &'a Card, problem: bool) -> El<'a> 
                 .height(z(15.0)),
             text(since.unwrap_or_default())
                 .size(z(SMALL))
-                .color(color.scale_alpha(0.65))
+                .color(MUTED)
                 .wrapping(text::Wrapping::None),
             text(time)
                 .size(z(SMALL))
@@ -2531,13 +2522,13 @@ fn project_header<'a>(app: &'a App, project: &'a Project, width: f32) -> El<'a> 
             .style(|_, status| button::Style {
                 background: Some(iced::Background::Color(GREEN.scale_alpha(
                     if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                        0.3
+                        alpha::EDGE
                     } else {
-                        0.14
+                        alpha::TINT
                     },
                 ))),
                 border: iced::Border {
-                    color: GREEN.scale_alpha(0.55),
+                    color: GREEN.scale_alpha(alpha::STRONG),
                     width: sp::HAIR,
                     radius: radius::MD.into(),
                 },
@@ -2772,7 +2763,11 @@ fn repo_menu<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             look.handle_color = MUTED;
             look.background = (if lit { CARD_HOVER } else { PANEL }).into();
             look.border = iced::Border {
-                color: if lit { VIOLET.scale_alpha(0.4) } else { LINE },
+                color: if lit {
+                    VIOLET.scale_alpha(alpha::STRONG)
+                } else {
+                    LINE
+                },
                 width: sp::HAIR,
                 radius: radius::LG.into(),
             };
@@ -2787,7 +2782,7 @@ fn repo_menu<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             },
             text_color: TEXT,
             selected_text_color: TEXT,
-            selected_background: VIOLET.scale_alpha(0.24).into(),
+            selected_background: VIOLET.scale_alpha(alpha::FILL).into(),
             shadow: crate::style::SHADOW_CARD,
         }),
         // A tooltip below the button would cover the first menu item.
@@ -3259,8 +3254,8 @@ fn head<'a>(
             // A dot with a soft ring in the column's colour.
             container(
                 container(Space::new().width(z(sp::S8)).height(z(sp::S8))).style(panel(
-                    mix(tint, Color::WHITE, flash),
-                    mix(tint, Color::WHITE, flash),
+                    mix(tint, LIGHT, flash),
+                    mix(tint, LIGHT, flash),
                     radius::ROUND
                 ))
             )
@@ -3589,7 +3584,7 @@ fn gone_view<'a>(
     .style(panel(
         mix(
             mix(crate::style::TASK, tint, 0.28 * shown),
-            mix(tint, Color::WHITE, 0.5),
+            mix(tint, LIGHT, 0.5),
             k,
         )
         .scale_alpha(fade),
@@ -3832,8 +3827,8 @@ fn model_chip<'a>(spec: &ModelSpec, size: f32) -> El<'a> {
         .size(size)
         .color(TEXT)
         .wrapping(text::Wrapping::None);
-    let chip = row![provider_mark(spec.provider, size * 1.25), name]
-        .spacing(size * 0.5)
+    let chip = row![provider_mark(spec.provider, size * mark::CHIP), name]
+        .spacing(size * mark::GAP)
         .align_y(Center);
     tip(chip, words::full_model(spec))
 }
@@ -3851,8 +3846,8 @@ fn model_tag<'a>(agent: Option<&Agent>) -> El<'a> {
     }
     let tint = tool_color(Some(agent));
     chip.style(panel(
-        tint.scale_alpha(0.10),
-        tint.scale_alpha(0.28),
+        tint.scale_alpha(alpha::TINT),
+        tint.scale_alpha(alpha::FILL),
         radius::SM,
     ))
     .into()
@@ -3954,7 +3949,7 @@ fn card_view<'a>(app: &'a App, project: &'a Project, item: &'a Card) -> El<'a> {
     let avatar = container(icon(Icon::Cpu, z(icon_size::MD), tool))
         .center_x(z(sp::S28))
         .center_y(z(sp::S28))
-        .style(wash(tool, 0.14, radius::MD));
+        .style(wash(tool, alpha::TINT, radius::MD));
     let mut head = Row::new().spacing(z(sp::S10));
     if let Some(chosen) = item.design.accent {
         let color = accent_color(chosen);
@@ -4299,7 +4294,7 @@ fn outcome_badge<'a>(outcome: Outcome) -> El<'a> {
             .wrapping(text::Wrapping::None),
     )
     .padding([z(sp::HAIR), z(sp::S6)])
-    .style(wash(tint, 0.16, radius::SM))
+    .style(wash(tint, alpha::TINT, radius::SM))
     .into()
 }
 
@@ -4781,7 +4776,7 @@ fn card_popup<'a>(
                 )
                 .width(Fill)
                 .padding(sp::S10)
-                .style(wash(BLUE, 0.07, radius::MD)),
+                .style(wash(BLUE, alpha::WASH, radius::MD)),
             );
         }
         body = body.push(thread);
@@ -4860,7 +4855,7 @@ fn card_popup<'a>(
     )
     .width(Fill)
     .padding(sp::S16)
-    .style(wash(accent, 0.12, radius::LG));
+    .style(wash(accent, alpha::TINT, radius::LG));
 
     // Destructive actions sit apart at the bottom, in red, and ask once.
     let removing = remove_ask == Some(item.id);
@@ -4949,7 +4944,7 @@ fn card_popup<'a>(
         top: (1.0 - progress) * 56.0,
         ..Padding::ZERO
     };
-    let shade = Color::from_rgba(0.0, 0.0, 0.0, SHADE * progress);
+    let shade = shade(progress);
     opaque(
         mouse_area(
             center(container(opaque(sheet)).padding(rise).center_y(Fill))
@@ -5199,7 +5194,7 @@ fn steps<'a>(
     let lead: El<'a> = if running {
         spinner(app, BLUE)
     } else {
-        icon(Icon::CheckCircle, icon_size::SM, GREEN.scale_alpha(0.8))
+        icon(Icon::CheckCircle, icon_size::SM, GREEN)
     };
     let head = button(
         row![
@@ -5290,7 +5285,7 @@ fn steps<'a>(
                 let tint = if state == Some(RowState::Failed) {
                     ORANGE
                 } else {
-                    MUTED.scale_alpha(0.7)
+                    MUTED
                 };
                 list = list.push(
                     container(
@@ -5302,7 +5297,7 @@ fn steps<'a>(
                             .shaping(text::Shaping::Advanced),
                     )
                     .width(Fill)
-                    .padding(Padding::ZERO.left(22))
+                    .padding(Padding::ZERO.left(sp::S24))
                     .clip(true),
                 );
             }
@@ -5386,7 +5381,7 @@ fn selectable_words<'a>(
             look.background = iced::Background::Color(Color::TRANSPARENT);
             look.border = iced::Border::default();
             look.value = ink.color;
-            look.selection = BLUE.scale_alpha(0.4);
+            look.selection = crate::style::CHAT_SELECTION;
             look
         })
 }
@@ -5586,7 +5581,7 @@ fn turn_fold<'a>(hidden: &[&'a Entry], open: bool, toggle: Message) -> El<'a> {
     };
     button(
         row![
-            icon(Icon::CheckCircle, icon_size::SM, GREEN.scale_alpha(0.8)),
+            icon(Icon::CheckCircle, icon_size::SM, GREEN),
             container(
                 text(label)
                     .size(text_size::CAPTION)
@@ -5685,11 +5680,7 @@ fn question_card<'a>(
     )
     .width(Fill)
     .padding(sp::S12)
-    .style(panel(
-        mix(LANE, tint, 0.06),
-        tint.scale_alpha(0.35),
-        radius::LG,
-    ))
+    .style(note_box(tint))
     .into()
 }
 
@@ -5752,7 +5743,7 @@ fn message_view<'a>(
                     .padding([sp::S10, sp::S14])
                     .style(panel(
                         mix(CARD, VIOLET, 0.30),
-                        VIOLET.scale_alpha(0.5),
+                        VIOLET.scale_alpha(alpha::STRONG),
                         radius::LG
                     )),
             ]
@@ -5794,11 +5785,7 @@ fn message_view<'a>(
         )
         .width(Fill)
         .padding(sp::S12)
-        .style(panel(
-            mix(LANE, BLUE, 0.06),
-            BLUE.scale_alpha(0.28),
-            radius::LG,
-        ))
+        .style(note_box(BLUE))
         .into(),
         Who::System => container(
             row![
@@ -5817,7 +5804,7 @@ fn message_view<'a>(
         .padding(sp::BUTTON)
         .style(panel(
             mix(LANE, ORANGE, 0.05),
-            ORANGE.scale_alpha(0.22),
+            ORANGE.scale_alpha(alpha::FILL),
             radius::MD,
         ))
         .into(),
@@ -5980,8 +5967,8 @@ fn chat<'a>(app: &'a App, project: &'a Project) -> El<'a> {
             .center_x(34)
             .center_y(34)
             .style(panel(
-                tool.scale_alpha(0.12),
-                tool.scale_alpha(0.32),
+                tool.scale_alpha(alpha::TINT),
+                tool.scale_alpha(alpha::EDGE),
                 radius::MD,
             )),
     );
@@ -6610,7 +6597,7 @@ fn repo_speed<'a>(settings: &'a Settings, index: usize, repo: &'a crate::model::
                 )
                 .width(Fill)
                 .padding(sp::S12)
-                .style(wash(VIOLET, 0.10, radius::MD)),
+                .style(wash(VIOLET, alpha::TINT, radius::MD)),
             );
         }
     }
@@ -7405,7 +7392,7 @@ fn model_picker<'a>(
         models = models.push(
             container(
                 row![
-                    provider_mark(*provider, 18.0),
+                    provider_mark(*provider, mark::PICKER),
                     text(words::tool(*provider))
                         .size(text_size::LABEL)
                         .font(bold()),
@@ -7455,7 +7442,7 @@ fn model_picker<'a>(
                     .width(Fill)
                     .padding(Padding {
                         left: sp::S36,
-                        ..Padding::from([8, 10])
+                        ..Padding::from([sp::S8, sp::S10])
                     })
                     .style(nav(on))
                     .on_press_maybe((usable || on).then(|| pick(clicked))),

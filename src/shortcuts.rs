@@ -13,7 +13,7 @@ use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector};
 
 use crate::Message;
 use crate::focus::{IsButton, button};
-use crate::style::{BG, LINE, MUTED, PANEL, bold, ghost, panel};
+use crate::style::{BG, LINE, MUTED, PANEL, alpha, bold, ghost, panel, radius, sp, text_size};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
@@ -134,41 +134,41 @@ pub fn list() -> Vec<(String, &'static str)> {
 
 /// The popup that lists the shortcuts.
 pub fn view<'a>() -> Element<'a, Message> {
-    let mut rows = iced::widget::Column::new().spacing(10);
+    let mut rows = iced::widget::Column::new().spacing(sp::S10);
     for (keys, what) in list() {
         rows = rows.push(
             row![
-                container(text(keys).size(13).font(bold())).width(190),
-                text(what).size(13).color(MUTED),
+                container(text(keys).size(text_size::LABEL).font(bold())).width(190),
+                text(what).size(text_size::LABEL).color(MUTED),
             ]
-            .spacing(12),
+            .spacing(sp::S12),
         );
     }
     let card = container(
         column![
             row![
                 text("Keyboard shortcuts")
-                    .size(18)
+                    .size(text_size::SUBHEAD)
                     .font(bold())
                     .width(Length::Fill),
-                button(text("Close").size(13))
-                    .padding([4, 10])
+                button(text("Close").size(text_size::LABEL))
+                    .padding(sp::BUTTON_SM)
                     .style(ghost(true))
                     .on_press(Message::Help),
             ]
             .align_y(iced::Center),
             rows,
         ]
-        .spacing(16),
+        .spacing(sp::BLOCK),
     )
-    .padding(22)
+    .padding(sp::SHEET)
     .width(480)
-    .style(panel(PANEL, LINE, 14.0));
+    .style(panel(PANEL, LINE, radius::XL));
     let scrim = container(center(opaque(card)))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(iced::Background::Color(BG.scale_alpha(0.7))),
+            background: Some(iced::Background::Color(BG.scale_alpha(alpha::BAR))),
             ..container::Style::default()
         });
     opaque(mouse_area(scrim).on_press(Message::Help)).into()
