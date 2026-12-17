@@ -3475,7 +3475,7 @@ impl App {
     }
 
     /// The thread the orchestrator chat shows: General when it is of another
-    /// project, or its card is over or gone.
+    /// project, or its card has no thread of its own.
     /// The project, agent and thread of the chat that is open.
     fn here(&self) -> Option<(u64, AgentId, model::Thread)> {
         Some((self.project()?.key, self.selected?, self.open_thread()))
@@ -7307,6 +7307,20 @@ impl App {
         clear_lfs_lines(project);
         // A closed card's thread is archived: its chat is not kept.
         project.archive_threads();
+        // The live process belongs to the last turn, even if new mail has
+        // already changed reply_thread. Let a running answer finish, but
+        // never resume its chat, even if the card reopens in the meantime.
+        if let Some(chief) = project.chief()
+            && let model::Thread::Card(card) = chief.cut_thread
+            && !project.open_threads.contains(&card)
+        {
+            let key = (pi, chief.id);
+            if let Some(turn) = self.turns.get_mut(&key) {
+                turn.discard_chat = true;
+            } else {
+                end_live(&mut self.lives, &mut self.ending, key, false);
+            }
+        }
         let first = project.agents.iter().position(|a| Some(a.id) == steered);
         for index in first.into_iter().chain(0..project.agents.len()) {
             let agent = &project.agents[index];
@@ -7682,6 +7696,7 @@ impl App {
                     pass,
                     tools,
                     retire_live: false,
+                    discard_chat: card.is_some_and(|id| !project.open_threads.contains(&id)),
                     live: used_live,
                     connected: live_connected,
                     used: Vec::new(),
@@ -7799,8 +7814,8 @@ impl App {
                 // The tool answered, so it has the prompt.
                 let given = turn.instructions.take();
                 let new = given.is_some();
-                if agent.tool_changed {
-                    // Even switching back to the original tool starts a fresh chat.
+                if agent.tool_changed || turn.discard_chat {
+                    // A retired card chat or a previous tool cannot be resumed.
                 } else if let Some((card, told)) = &turn.chat {
                     // A card thread has its own chat; General keeps its own.
                     let chat = agent.chats.entry(*card).or_default();
@@ -7965,10 +7980,8 @@ impl App {
                 }
                 let unsent = agent.unsent.take();
                 let turn = self.turns.remove(&(pi, id));
-                if turn.as_ref().is_some_and(|t| t.retire_live)
-                    && let Some(live) = self.lives.remove(&(pi, id))
-                {
-                    live.close();
+                if turn.as_ref().is_some_and(|t| t.retire_live || t.discard_chat) {
+                    end_live(&mut self.lives, &mut self.ending, (pi, id), false);
                 }
                 let connected = turn.as_ref().is_some_and(|t| t.connected);
                 let used = turn.map(|t| t.used).unwrap_or_default();
@@ -10161,6 +10174,9 @@ struct Turn {
     tools: bool,
     /// The live process closes when this turn ends (its tools did not connect).
     retire_live: bool,
+    /// This turn was started in an archive or its card closed mid-turn.
+    /// Discard even a late session id and retire the process on completion.
+    discard_chat: bool,
     /// This turn ran in a live session.
     live: bool,
     /// The tool said Sugento's server is connected.
@@ -10282,7 +10298,7 @@ fn opening(
 }
 
 /// The orchestrator chat of a card thread, when the next turn is in one: its
-/// card. Only the orchestrator has them, and only for a card that is open.
+/// card. Only the orchestrator has them, including one-off archived turns.
 fn thread_card(project: &Project, agent: &Agent) -> Option<u64> {
     match project.home(agent.reply_thread) {
         model::Thread::Card(card) if agent.role == Role::Chief => Some(card),

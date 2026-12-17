@@ -240,16 +240,19 @@ pub const OPEN_THREAD: &str = "Open thread";
 /// archived: "Login page: merged". A click opens the thread.
 pub fn thread_closed(title: &str, card: &crate::model::Card) -> String {
     let title: String = title.chars().take(80).collect();
+    format!("{title}: {}", thread_outcome(card))
+}
+
+pub fn thread_outcome(card: &crate::model::Card) -> &'static str {
     use crate::card_tools::Outcome;
-    let how = match card.marks.ended.as_ref().map(|e| e.outcome) {
+    match card.marks.ended.as_ref().map(|e| e.outcome) {
         _ if card.closed => "closed",
         _ if card.merged => "merged",
         Some(Outcome::Success) => "done",
         Some(Outcome::Cancelled) => "cancelled",
         Some(Outcome::Failed) => "failed",
         None => "closed",
-    };
-    format!("{title}: {how}")
+    }
 }
 
 // ------------------------------------------------- the bar above the board

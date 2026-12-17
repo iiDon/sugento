@@ -3542,6 +3542,9 @@ fn a_card_brief_names_the_card_and_follows_its_title_state_steps_and_pr() {
         );
     }
     project.cards[0].merged = true;
+    let archived = crate::thread_brief::brief(project, card).unwrap();
+    assert!(archived.contains("State: merged"));
+    project.cards.remove(0);
     assert!(crate::thread_brief::brief(project, card).is_none());
 }
 
@@ -3778,6 +3781,71 @@ fn live_chats_are_separate_and_a_reopened_process_gets_the_card_brief() {
 }
 
 #[test]
+fn archived_turns_leave_general_alone_and_reopening_gets_a_full_brief() {
+    for provider in ["claude", "codex"] {
+        let (mut app, chief) = quiet_chief_app();
+        let project = &mut app.state.projects[0];
+        project.live_session = true;
+        let card = project.cards[0].id;
+        let thread = model::Thread::Card(card);
+        let agent = chief_mut(project);
+        agent.set_spec(model::ModelSpec::parse(provider).unwrap());
+        agent.session = Some("general".into());
+        say(&mut app, chief, thread, "before");
+        give_session(&mut app, chief, "before");
+        end_turn(&mut app, chief);
+        let key = (0, chief);
+        let idle = app.lives[&key].clone();
+        app.state.projects[0].cards[0].merged = true;
+        let _ = app.after_change(0);
+        assert!(idle.is_over() && !app.lives.contains_key(&key));
+        assert!(!chief_of(&app, chief).chats.contains_key(&card));
+
+        say(&mut app, chief, thread, "after");
+        let archived = app.lives[&key].clone();
+        assert!(prompt_of(&app, chief).contains("only about card"));
+        assert!(app.turns[&key].general.is_none());
+        assert!(!app.turns[&key].resumed);
+        give_session(&mut app, chief, "temporary");
+        assert!(!chief_of(&app, chief).chats.contains_key(&card));
+        end_turn(&mut app, chief);
+        assert!(archived.is_over() && !app.lives.contains_key(&key));
+        assert_eq!(chief_of(&app, chief).session.as_deref(), Some("general"));
+
+        app.state.projects[0].cards[0].merged = false;
+        say(&mut app, chief, thread, "reopened");
+        assert!(prompt_of(&app, chief).contains("only about card"));
+        assert!(!app.turns[&key].resumed);
+        give_session(&mut app, chief, "reopened");
+        end_turn(&mut app, chief);
+        assert!(chief_of(&app, chief).chats.contains_key(&card));
+    }
+}
+
+#[test]
+fn closing_mid_turn_does_not_revive_the_chat_on_a_late_session_event() {
+    let (mut app, chief) = quiet_chief_app();
+    let project = &mut app.state.projects[0];
+    project.live_session = true;
+    let card = project.cards[0].id;
+    chief_mut(project).set_spec(model::ModelSpec::parse("claude").unwrap());
+    let thread = model::Thread::Card(card);
+    say(&mut app, chief, thread, "before");
+    let running = app.lives[&(0, chief)].clone();
+    app.state.projects[0].cards[0].merged = true;
+    let _ = app.after_change(0);
+    assert!(!running.is_over());
+    app.state.projects[0].cards[0].merged = false;
+    let _ = app.after_change(0);
+    give_session(&mut app, chief, "too late");
+    end_turn(&mut app, chief);
+    assert!(running.is_over());
+    assert!(!chief_of(&app, chief).chats.contains_key(&card));
+    say(&mut app, chief, thread, "reopened");
+    assert!(prompt_of(&app, chief).contains("only about card"));
+}
+
+#[test]
 fn state_saved_before_card_chats_loads_and_keeps_working() {
     let old = include_str!("testdata/state-0.11.1.json");
     let state: model::State = serde_json::from_str(old).unwrap();
@@ -3980,8 +4048,12 @@ fn a_card_chat_is_told_only_what_changed() {
     }
     let (said, _) = crate::thread_brief::tell(project, card, Some(&told)).unwrap();
     assert_eq!(said.unwrap().matches("\n- ").count(), 12);
-    // Over: no brief at all.
+    // An archived turn gets a fresh brief even with an old baseline.
     project.cards[0].merged = true;
+    let (said, _) = crate::thread_brief::tell(project, card, Some(&told)).unwrap();
+    assert!(said.unwrap().contains("only about card"));
+    // A legacy closed card still belongs to General.
+    project.talk_in_general = Some([card].into());
     assert!(crate::thread_brief::tell(project, card, Some(&told)).is_none());
 }
 
