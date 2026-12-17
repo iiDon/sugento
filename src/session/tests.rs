@@ -1599,14 +1599,19 @@ fn codex_request(session: Option<&str>) -> TurnRequest {
 }
 
 /// A live Codex session on the fake, with its chat open.
-async fn codex_started(session: Option<&str>) -> Live {
+pub(crate) async fn codex_started(session: Option<&str>) -> Live {
     let request = codex_request(session);
     let live = Live::new(&request);
+    open_fake_codex(&live, session).await;
+    live
+}
+
+pub(crate) async fn open_fake_codex(live: &Live, session: Option<&str>) {
+    let request = codex_request(session);
     let child = live.0.tree.spawn(&mut fake("codex", 0)).unwrap();
     live.attach(child, None).unwrap();
     let config = runner::codex_live_config(&request).await.unwrap();
     live.open_chat(&request, config).await.unwrap();
-    live
 }
 
 fn usage_of(events: &[RunEvent]) -> Vec<(u64, bool)> {

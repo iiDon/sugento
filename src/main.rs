@@ -6465,9 +6465,15 @@ impl App {
             return;
         };
         if turn.requested_spec.provider == Provider::Codex
-            && let (Some(server), Some(pass)) = (&self.mcp, &turn.pass)
+            && let Some(server) = &self.mcp
         {
-            turn.connected |= server.listed(&pass.attach().token);
+            // A fast turn can already be unbound when its text reaches the UI.
+            turn.connected |= self.lives.get(&key).and_then(session::Live::connected) == Some(true)
+                || server.listed(mcp::Owner {
+                    project: key.0,
+                    agent: key.1,
+                    turn: turn.number,
+                });
         }
     }
 

@@ -184,6 +184,10 @@ impl Live {
     /// Hands the process the token (and its files) it will start with. The
     /// request that starts it must carry this pass's `attach`.
     pub fn adopt(&self, pass: crate::mcp::Pass) {
+        if self.0.provider == Provider::Codex {
+            // Codex connects during thread/start, before send binds the turn.
+            pass.unbind();
+        }
         *lock(&self.0.secret) = Some(pass.attach().token);
         *lock(&self.0.pass) = Some(pass);
     }
@@ -208,6 +212,9 @@ impl Live {
 
     /// Did the process say Sugento's server connected? `None`: not said yet.
     pub fn connected(&self) -> Option<bool> {
+        if self.0.provider == Provider::Codex {
+            return lock(&self.0.pass).as_ref().map(crate::mcp::Pass::listed);
+        }
         *lock(&self.0.tools)
     }
 

@@ -1231,6 +1231,66 @@ fn start_codex(app: &mut App, id: AgentId) {
 }
 
 #[test]
+fn live_codex_can_list_before_binding_and_call_across_turns() {
+    let (mut app, folder) = app("codex-list");
+    let (_, worker, _) = team(&mut app);
+    app.state.projects[0].live_session = true;
+    let home = fake_home(&folder);
+    let (mut server, listener) = Server::bind(folder.join("live")).unwrap();
+    server.use_codex_home(home);
+    serving(&server, listener);
+    app.mcp = Some(server);
+    start_codex(&mut app, worker);
+    let key = (0, worker);
+    let live = app.lives[&key].clone();
+    let server = app.mcp.as_ref().unwrap();
+    let token = lock(&server.tokens)
+        .iter()
+        .find(|(_, (owner, ..))| owner.agent == worker)
+        .unwrap()
+        .0
+        .clone();
+    assert_eq!(stamp_of(&app, &token).turn, IDLE);
+    assert_eq!(
+        post(server.port, &token.0, &rpc("tools/list", json!({}))).0,
+        200
+    );
+    let role = app.state.projects[0].agent(worker).unwrap().role.clone();
+    let rt = crate::session::tests::runtime();
+    rt.block_on(async {
+        crate::session::tests::open_fake_codex(&live, None).await;
+        for prompt in ["first", "second"] {
+            let number = app.turns[&key].number;
+            let owner = Owner {
+                project: 0,
+                agent: worker,
+                turn: number,
+            };
+            live.send("slow", true, Some((owner, role.clone())))
+                .unwrap();
+            let mut events = std::pin::pin!(live.events());
+            let event = timeout(Duration::from_secs(10), events.next())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(event, RunEvent::Session(_)));
+            let _ = app.on_run(0, worker, number, event);
+            assert!(ask(&mut app, &token, json!({})).is_ok(), "{prompt}");
+            assert!(app.turns[&key].connected);
+            if prompt == "first" {
+                assert!(live.interrupt());
+                assert!(live.settled().await);
+                assert!(ask(&mut app, &token, json!({})).is_err());
+                end(&mut app, worker, "ok");
+                start_codex(&mut app, worker);
+            }
+        }
+        app.halt_all();
+    });
+    let _ = std::fs::remove_dir_all(folder);
+}
+
+#[test]
 fn a_stopped_or_killed_codex_turn_takes_its_profile_with_it() {
     for stopped_by_user in [true, false] {
         let (mut app, folder) = app(if stopped_by_user {
