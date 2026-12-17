@@ -9527,7 +9527,7 @@ impl App {
     }
 
     /// A card's pull request was merged: its worker is done, and the card
-    /// moves to the Shipped column. Only the newest few per repo are kept.
+    /// moves to the Shipped column. Only the newest few per repo stay visible.
     fn ship_card(&mut self, pi: usize, card_id: u64) {
         const KEPT: usize = 8;
         let Some(project) = self.state.projects.get_mut(pi) else {
@@ -9565,8 +9565,29 @@ impl App {
             .map(|c| (c.updated, c.id))
             .collect();
         shipped.sort();
-        let old: Vec<u64> = shipped.iter().rev().skip(KEPT).map(|c| c.1).collect();
-        project.cards.retain(|c| !old.contains(&c.id));
+        let old: std::collections::HashSet<_> =
+            shipped.iter().rev().skip(KEPT).map(|c| c.1).collect();
+        if !old.is_empty() {
+            // Trimming the board must not send archived talk back to General.
+            // Keep its card off the board while the transcript still needs it.
+            let homes = project.homes();
+            let talk: std::collections::HashSet<_> = project
+                .chief()
+                .into_iter()
+                .flat_map(|a| &a.transcript)
+                .filter_map(|e| match homes.of(e.thread) {
+                    model::Thread::Card(id) => Some(id),
+                    model::Thread::General => None,
+                })
+                .collect();
+            project.cards.retain_mut(|card| {
+                if !old.contains(&card.id) {
+                    return true;
+                }
+                card.marks.archived = true;
+                talk.contains(&card.id)
+            });
+        }
         // The worker's folder is removed by the caller, after `ending_of`
         // says its tree is gone; nothing else here touches a folder.
         self.halt(pi, worker, Halt::App);

@@ -1648,6 +1648,34 @@ fn a_deleted_or_finished_open_card_falls_back_to_general() {
 }
 
 #[test]
+fn trimming_shipped_cards_keeps_the_archived_talk_out_of_general() {
+    let mut app = chief_app();
+    let project = &mut app.state.projects[0];
+    let mut card = project.cards[0].clone();
+    let id = card.id;
+    project.archive_threads();
+    card.merged = true;
+    card.updated = 1;
+    project.cards = vec![card.clone()];
+    project.archive_threads();
+    // Another nine merges in this repo push two cards off the board.
+    for n in 2..=10 {
+        card.id = project.next();
+        card.worker = project.next();
+        card.updated = n;
+        project.cards.push(card.clone());
+    }
+    app.ship_card(0, card.id);
+    let project = &app.state.projects[0];
+    let thread = model::Thread::Card(id);
+    assert_eq!(project.home(thread), thread);
+    assert!(project.cards.iter().any(|c| c.id == id && c.is_archived()));
+    assert_eq!(project.cards.len(), 9, "the other old card had no talk");
+    let archived = crate::ui::threads::archived(project, project.chief().unwrap(), model::Thread::General);
+    assert!(archived.iter().any(|line| line.thread == thread));
+}
+
+#[test]
 fn a_closed_cards_thread_is_archived_found_by_ctrl_k_and_its_chat_freed() {
     use crate::palette::{Go, Msg};
     let mut app = chief_app();
