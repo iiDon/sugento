@@ -296,6 +296,103 @@ fn links_in_the_source_are_not_copied() {
     assert!(outside.0.join("secret.txt").is_file());
 }
 
+const CARGO_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+     # This file is a cache directory tag created by cargo.\n";
+
+#[test]
+fn cargos_incremental_folders_are_not_copied_or_counted() {
+    let main = Temp::new("incr-main");
+    let tree = Temp::new("incr-tree");
+    put(&main.0, "target/CACHEDIR.TAG", CARGO_TAG, 100);
+    put(&main.0, "target/debug/deps/a.rlib", "aaaa", 100);
+    put(
+        &main.0,
+        "target/debug/incremental/s/x.bin",
+        &"x".repeat(50),
+        100,
+    );
+    let triple = "target/x86_64-pc-windows-msvc";
+    put(
+        &main.0,
+        &format!("{triple}/release/incremental/s/y.bin"),
+        "yy",
+        100,
+    );
+    // Other folders of that name are ordinary build output.
+    put(&main.0, "target/incremental/keep.txt", "k", 100);
+    put(
+        &main.0,
+        "target/debug/build/p/incremental/keep.txt",
+        "k",
+        100,
+    );
+    let outputs = ["build", "deps", ".fingerprint", "examples"];
+    for output in outputs {
+        let file = format!("target/debug/{output}/incremental/keep.txt");
+        put(&main.0, &file, "k", 100);
+    }
+    // Room for the retained files, but not the incremental cache too.
+    let mut tight = env();
+    tight.free_bytes = |_| Some(130);
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &tight,
+    );
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    let to = tree.0.join("target");
+    for output in outputs {
+        let file = format!("debug/{output}/incremental/keep.txt");
+        assert!(to.join(file).is_file());
+    }
+    assert!(to.join("debug/deps/a.rlib").is_file());
+    assert!(!to.join("debug/incremental").exists());
+    assert!(!tree.0.join(triple).join("release/incremental").exists());
+    assert!(to.join("incremental/keep.txt").is_file());
+    assert!(to.join("debug/build/p/incremental/keep.txt").is_file());
+}
+
+#[test]
+fn incremental_is_copied_when_the_folder_is_not_cargos() {
+    let main = Temp::new("incr-other-main");
+    let tree = Temp::new("incr-other-tree");
+    put(&main.0, "out/debug/incremental/x.txt", "x", 100);
+    put(
+        &main.0,
+        "out/CACHEDIR.TAG",
+        "Signature: 8a477f597d28d172789f06886806bc55\n# Not created by cargo.\n",
+        100,
+    );
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("out"),
+        &env(),
+    );
+    assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    assert!(tree.0.join("out/debug/incremental/x.txt").is_file());
+}
+
+#[test]
+fn a_build_writing_only_its_incremental_cache_is_still_busy() {
+    let main = Temp::new("incr-busy-main");
+    let tree = Temp::new("incr-busy-tree");
+    put(&main.0, "target/CACHEDIR.TAG", CARGO_TAG, 100);
+    put(&main.0, "target/debug/deps/a.rlib", "a", 100);
+    put(&main.0, "target/debug/incremental/s/x.bin", "x", 0);
+    let out = seed_one(
+        std::slice::from_ref(&main.0),
+        &tree.0,
+        Path::new("target"),
+        &env(),
+    );
+    assert!(
+        matches!(out, Outcome::Skipped(ref l) if l.contains("no finished")),
+        "{out:?}"
+    );
+}
+
 #[test]
 fn a_destination_under_a_link_is_refused() {
     let main = Temp::new("destlink-main");
@@ -415,6 +512,9 @@ fn an_edited_file_is_never_fresh_from_the_seed() {
         &quiet,
     );
     assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
+    // A debug build has an incremental cache; it is left out of the copy.
+    assert!(main.0.join("target/debug/incremental").is_dir());
+    assert!(!tree.0.join("target/debug/incremental").exists());
 
     // The sources keep their times (`fs::copy` does), so the seed alone must
     // be enough: the crate is Fresh, nothing is compiled. (A git checkout has
@@ -594,6 +694,10 @@ fn with_the_opt_in_the_newest_finished_worker_folder_is_used() {
     put(&repo, "target/who.txt", "main", 7200);
     put(&older, "target/who.txt", "old", 3600);
     put(&newer, "target/who.txt", "new", 600);
+    put(&newer, "target/CACHEDIR.TAG", CARGO_TAG, 600);
+    put(&newer, "target/fast/incremental/x", "cache", 600);
+    put(&newer, "target/fast/Incremental2/x", "keep", 600);
+    put(&newer, "target/debug/Incremental/x", "case", 600);
     let busy = root.0.join(".sugento-worktrees/a-w3");
     git(
         &repo,
@@ -614,6 +718,12 @@ fn with_the_opt_in_the_newest_finished_worker_folder_is_used() {
     let has = |p: &Path| all.iter().any(|x| same_folder(x, p));
     assert!(has(&repo) && has(&older) && has(&newer), "{all:?}");
     let out = seed_one(&all, &tree, Path::new("target"), &env());
+    assert!(!tree.join("target/fast/incremental").exists());
+    assert!(tree.join("target/fast/Incremental2/x").is_file());
+    assert_eq!(
+        tree.join("target/debug/Incremental/x").is_file(),
+        !cfg!(windows)
+    );
     assert!(matches!(out, Outcome::Copied(..)), "{out:?}");
     assert_eq!(
         fs::read_to_string(tree.join("target/who.txt")).unwrap(),

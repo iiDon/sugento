@@ -6,6 +6,20 @@
 //! file times and sizes, and a new folder has new times, so our own crate is
 //! rebuilt (see the test that builds after an edit).
 //!
+//! Why our own crate is rebuilt, and stays so: its sources have new file
+//! times in a new folder. Putting the old times back on unchanged files would
+//! make it Fresh, but it is not safe: the reused test binaries keep the paths
+//! of the folder they were built in (`env!("CARGO_MANIFEST_DIR")`,
+//! `CARGO_BIN_EXE_*`; cargo does not check them when the folder moves), so a
+//! worker's tests would read the main checkout's files and run its program.
+//! Rustc's `incremental` cache is not copied either (`unused_cache`): rustc
+//! throws it away in a new folder.
+//!
+//! Only `target` is offered by default. Other kinds (`node_modules`,
+//! `.venv`) hold links or absolute paths back to the folder they were made in,
+//! which a plain copy leaves out or keeps pointing at the main checkout; a
+//! user may still add them to the list.
+//!
 //! Rules:
 //! - Each folder is a repo-relative path that is git-ignored and inside the
 //!   repo. No `..`, no absolute path, no link on the way.
@@ -15,7 +29,7 @@
 //!   `QUIET` seconds (a running build keeps writing files), and no file changes
 //!   while it is copied. A copy that sees a change is dropped.
 //! - Plain copy. Links (symlinks, junctions) are never copied. No hard links,
-//!   no shared target folder.
+//!   no shared target folder. Cargo's `incremental` folders are left out.
 //! - Never into a folder that already holds something.
 //! - Skipped with one log line when the disk would be left with less than
 //!   `MARGIN` free, or when it takes longer than `LIMIT`.
@@ -228,8 +242,53 @@ enum Stop {
     Busy,
 }
 
-/// Counts the files and finds the newest file time. Links are not followed.
-fn scan(dir: &Path, env: &Env, into: &mut Scan) -> Result<(), Stop> {
+/// True for a cargo `incremental` folder (`<profile>/incremental` or
+/// `<target triple>/<profile>/incremental`) inside `root`, a cargo target
+/// folder (it has cargo's `CACHEDIR.TAG`). It is not copied: rustc keys that
+/// cache on the folder it builds in, and in a new folder it says "completely
+/// ignoring cache because of differing commandline arguments" and starts
+/// over. In this repo it is a third to a half of `target`.
+fn unused_cache(root: &Path, dir: &Path) -> bool {
+    let matches = |name: &std::ffi::OsStr, expected: &str| {
+        name == expected || (cfg!(windows) && name.eq_ignore_ascii_case(expected))
+    };
+    let Ok(relative) = dir.strip_prefix(root) else {
+        return false;
+    };
+    let mut parts = relative.iter().rev();
+    if !parts.next().is_some_and(|n| matches(n, "incremental")) {
+        return false;
+    }
+    let Some(profile) = parts.next() else {
+        return false;
+    };
+    // A third component may be a target triple, but debug/build/incremental
+    // and similar paths are build output, not a cross-compiled profile.
+    if parts.next().is_some()
+        && (parts.next().is_some()
+            || ["build", "deps", ".fingerprint", "examples"]
+                .iter()
+                .any(|name| matches(profile, name)))
+    {
+        return false;
+    }
+    let path = root.join("CACHEDIR.TAG");
+    if !std::fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.is_file() && !is_link(&m) && m.len() < 4096)
+    {
+        return false;
+    }
+    std::fs::read_to_string(path).is_ok_and(|tag| {
+        let mut lines = tag.lines();
+        lines.next() == Some("Signature: 8a477f597d28d172789f06886806bc55")
+            && lines.next() == Some("# This file is a cache directory tag created by cargo.")
+    })
+}
+
+/// Counts the bytes that will be copied and finds the newest file time.
+/// Links are not followed. A folder that is not copied (`unused_cache`) still
+/// counts for the time: a running build writes there too.
+fn scan(root: &Path, dir: &Path, env: &Env, into: &mut Scan, copied: bool) -> Result<(), Stop> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(());
     };
@@ -244,9 +303,13 @@ fn scan(dir: &Path, env: &Env, into: &mut Scan) -> Result<(), Stop> {
             continue;
         }
         if meta.is_dir() {
-            scan(&entry.path(), env, into)?;
+            let path = entry.path();
+            let copied = copied && !unused_cache(root, &path);
+            scan(root, &path, env, into, copied)?;
         } else if let Ok(time) = meta.modified() {
-            into.bytes += meta.len();
+            if copied {
+                into.bytes += meta.len();
+            }
             into.newest = into.newest.max(time);
         }
     }
@@ -276,7 +339,7 @@ fn newest_finished(
             bytes: 0,
             newest: SystemTime::UNIX_EPOCH,
         };
-        scan(&dir, env, &mut found)?;
+        scan(&dir, &dir, env, &mut found, true)?;
         if found.bytes == 0 {
             continue;
         }
@@ -341,6 +404,9 @@ fn copy_tree(
         }
         let target = to.join(entry.file_name());
         if meta.is_dir() {
+            if unused_cache(root, &path) {
+                continue;
+            }
             copy_tree(root, &path, &target, env, started, held)?;
         } else if meta.is_file() {
             let time = meta.modified().map_err(|_| Stop::Busy)?;
