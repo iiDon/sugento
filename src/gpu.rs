@@ -14,12 +14,30 @@
 //! off, and `WGPU_BACKEND=vulkan,dx12,gl` gets the old start back. Remote
 //! Desktop sessions are left alone: Vulkan may list the GPU there and still
 //! not draw to the window, and only the full list falls back to DX12.
+//!
+//! Safety nets: the check gives up after `WAIT`; a start that chose Vulkan
+//! alone and never reached its first window (a driver crash or hang) leaves
+//! a `FAILED` file in the data folder, and later starts then keep the full
+//! list. `SUGENTO_ALL_GPU_BACKENDS=1` turns the check off, or delete the file
+//! to try again.
 
 use iced::wgpu;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
-type Check = std::thread::JoinHandle<Option<wgpu::Instance>>;
+/// How long the start waits for the check. A hung driver then costs this
+/// much, and the full list is used (iced's own setup would meet the same
+/// driver, so the full list is no worse than before).
+const WAIT: Duration = Duration::from_secs(3);
+/// Written in the data folder before Vulkan alone is chosen and removed at
+/// the first window. If it is there at the next start, that start died or
+/// hung in between: Vulkan alone is not tried again.
+const FAILED: &str = "gpu-vulkan-unfinished";
+
+/// The check's answer: Vulkan's instance if it lists a real GPU.
+type Check = Receiver<Option<wgpu::Instance>>;
 
 /// The running check, from `start` until `choose`.
 static CHECK: Mutex<Option<Check>> = Mutex::new(None);
@@ -40,16 +58,24 @@ pub fn start() {
         let wanted = should_check(
             std::env::var_os("WGPU_BACKEND").is_some(),
             std::env::var_os("ICED_BACKEND").is_some(),
+            std::env::var_os("SUGENTO_ALL_GPU_BACKENDS").is_some(),
             remote_session(),
+            // Without a data folder the guard cannot be kept: no check.
+            marker().is_some_and(|file| !file.exists()),
         );
         if !wanted {
             return;
         }
-        let check = std::thread::Builder::new()
+        let (send, receive) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
             .name("gpu check".into())
-            .spawn(vulkan_gpu)
-            .ok();
-        *CHECK.lock().unwrap_or_else(|e| e.into_inner()) = check;
+            .spawn(move || {
+                // A panic in the driver drops `send`: a failed check.
+                let _ = send.send(vulkan_gpu());
+            });
+        if spawned.is_ok() {
+            *CHECK.lock().unwrap_or_else(|e| e.into_inner()) = Some(receive);
+        }
     }
 }
 
@@ -60,12 +86,14 @@ pub fn choose() {
     let Some(check) = check else {
         return;
     };
-    // A panic in the driver is a failed check: the full list is used.
-    match check.join() {
-        Ok(Some(instance)) => {
-            // SAFETY: Windows only (no check runs elsewhere), where the
-            // environment is guarded by std's lock and the system's; iced
-            // reads it on this thread.
+    // A panic, a hang past `WAIT` or no real GPU: the full list is used.
+    match check.recv_timeout(WAIT) {
+        Ok(Some(instance)) if mark_unfinished() => {
+            // SAFETY: Windows only (no check runs elsewhere). There std reads
+            // and writes the environment with SetEnvironmentVariableW and
+            // GetEnvironmentVariableW, which the system locks, so other
+            // threads reading it (also `main` sets PATH the same way) cannot
+            // race. iced reads it on this thread, later in the same call.
             unsafe { std::env::set_var("WGPU_BACKEND", "vulkan") };
             SET.store(true, Ordering::Relaxed);
             *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(instance);
@@ -85,11 +113,25 @@ pub fn ready() {
     if SET.swap(false, Ordering::Relaxed) {
         // SAFETY: as in `choose`.
         unsafe { std::env::remove_var("WGPU_BACKEND") };
+        // The window is up on Vulkan alone: the guard has done its work.
+        if let Some(file) = marker() {
+            let _ = std::fs::remove_file(file);
+        }
     }
     if let Some(instance) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take() {
         // Closing it unloads nothing iced uses, but costs a few ms.
         std::thread::spawn(move || drop(instance));
     }
+}
+
+/// The guard file, where there is a data folder.
+fn marker() -> Option<std::path::PathBuf> {
+    crate::store::folder().map(|folder| folder.join(FAILED))
+}
+
+/// Writes the guard file; false (and no Vulkan alone) if it cannot be written.
+fn mark_unfinished() -> bool {
+    marker().is_some_and(|file| std::fs::write(file, b"").is_ok())
 }
 
 /// The check: Vulkan's instance if it lists a real GPU.
@@ -117,11 +159,18 @@ fn remote_session() -> bool {
     unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
 }
 
-/// Whether to check at all: not when the user picked a backend or renderer,
-/// and not over Remote Desktop.
+/// Whether to check at all: not when the user picked a backend or renderer
+/// or turned it off, not over Remote Desktop, and not after a start that
+/// chose Vulkan alone and did not finish.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn should_check(wgpu_backend_set: bool, iced_backend_set: bool, remote: bool) -> bool {
-    !wgpu_backend_set && !iced_backend_set && !remote
+fn should_check(
+    wgpu_backend_set: bool,
+    iced_backend_set: bool,
+    opted_out: bool,
+    remote: bool,
+    guard_free: bool,
+) -> bool {
+    !wgpu_backend_set && !iced_backend_set && !opted_out && !remote && guard_free
 }
 
 /// Whether Vulkan alone gets the same GPU the full list would: it lists a
@@ -144,12 +193,16 @@ mod tests {
 
     #[test]
     fn checks_only_when_nothing_was_picked_and_not_remote() {
-        assert!(should_check(false, false, false));
+        assert!(should_check(false, false, false, false, true));
         // The user's own WGPU_BACKEND or ICED_BACKEND wins.
-        assert!(!should_check(true, false, false));
-        assert!(!should_check(false, true, false));
+        assert!(!should_check(true, false, false, false, true));
+        assert!(!should_check(false, true, false, false, true));
+        // SUGENTO_ALL_GPU_BACKENDS turns the check off.
+        assert!(!should_check(false, false, true, false, true));
         // Remote Desktop keeps the full list (DX12 can draw there).
-        assert!(!should_check(false, false, true));
+        assert!(!should_check(false, false, false, true, true));
+        // A start that chose Vulkan alone and did not finish: not again.
+        assert!(!should_check(false, false, false, false, false));
     }
 
     #[test]
