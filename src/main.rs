@@ -540,6 +540,8 @@ fn main() -> iced::Result {
                 },
             );
             store::log_exit(&reason);
+            // The newest save is whole data: write it before the app goes.
+            store::finish_within(std::time::Duration::from_secs(2));
             before(info);
         }));
     }
@@ -12648,6 +12650,23 @@ pub(crate) mod tests {
         let path = store::folder().unwrap().join("state.json");
         let raw: model::State = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(raw.scale, 1.75);
+    }
+
+    /// Review of #525: demo mode never hands anything to the writer, also on
+    /// Quit.
+    #[test]
+    fn demo_mode_never_writes_the_state() {
+        let mut app = test_app();
+        app.demo = true;
+        app.state.scale = 2.5;
+        app.save();
+        let _ = app.update(Message::Quit);
+        assert!(store::finish());
+        let path = store::folder().unwrap().join("state.json");
+        if let Ok(raw) = std::fs::read(path) {
+            let saved: model::State = serde_json::from_slice(&raw).unwrap();
+            assert_ne!(saved.scale, 2.5);
+        }
     }
 
     #[test]

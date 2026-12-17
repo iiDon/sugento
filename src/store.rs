@@ -297,9 +297,22 @@ pub fn save_failing() -> bool {
 /// On Quit: waits until the last save is on the disk, at most `QUIT_WAIT`.
 /// Says whether everything was written.
 pub fn finish() -> bool {
-    let done = WRITER.flush(None, QUIT_WAIT);
+    finish_within(QUIT_WAIT)
+}
+
+/// Like `finish`, for ends that give little time: Windows signing out or
+/// shutting down (it can end the app as soon as the message is answered),
+/// and a panic. The last save is made before the change is shown, so the
+/// text waiting here is whole data, never half a change.
+pub fn finish_within(wait: Duration) -> bool {
+    // The writer thread itself (a panic inside a write) would wait for its
+    // own write.
+    if std::thread::current().name() == Some("state-writer") {
+        return false;
+    }
+    let done = WRITER.flush(None, wait);
     if !done {
-        eprintln!("The last save did not reach the disk in {QUIT_WAIT:?}.");
+        eprintln!("The last save did not reach the disk in {wait:?}.");
         log_exit("quit: the last save did not finish");
     }
     done
@@ -1211,6 +1224,114 @@ mod tests {
         assert!(writer.flush(None, LONG));
         assert!(!writer.failing());
         assert!(writer.lock().pending.is_empty());
+    }
+
+    /// Review of #525: an older text must never be written after a newer one,
+    /// also when its write fails and is tried again.
+    #[test]
+    fn a_failed_old_write_never_comes_back_over_newer_data() {
+        let (gate, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let tried = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let log = tried.clone();
+        let writer = own_writer(Duration::from_millis(10), move |_, text| {
+            let mark = mark_of(text);
+            log.lock().unwrap().push(mark);
+            if mark == 1.0 {
+                // Fails, but only after the newer data came in.
+                wait.lock().unwrap().recv().unwrap();
+                return false;
+            }
+            true
+        });
+        let path = PathBuf::from("order").join("state.json");
+        writer.put(path.clone(), marked(1.0));
+        let started = Instant::now();
+        while tried.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < LONG, "the writer never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        writer.put(path.clone(), marked(2.0));
+        gate.send(()).unwrap();
+        assert!(writer.flush(None, LONG));
+        assert_eq!(*tried.lock().unwrap(), [1.0, 2.0]);
+        assert!(!writer.failing());
+    }
+
+    /// Review of #525: while the disk fails, newer saves replace the waiting
+    /// one; what is tried never goes back to an older text, and only the
+    /// newest is written once the disk works.
+    #[test]
+    fn retries_never_go_back_to_older_data() {
+        let works = std::sync::Arc::new(AtomicBool::new(false));
+        let tried = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (disk, log) = (works.clone(), tried.clone());
+        let writer = own_writer(Duration::from_millis(5), move |_, text| {
+            let ok = disk.load(Ordering::SeqCst);
+            log.lock().unwrap().push((mark_of(text), ok));
+            ok
+        });
+        let path = PathBuf::from("backoff").join("state.json");
+        writer.put(path.clone(), marked(1.0));
+        let started = Instant::now();
+        while !writer.failing() {
+            assert!(started.elapsed() < LONG, "the write never failed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for mark in 2..=6 {
+            writer.put(path.clone(), marked(mark as f32));
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        works.store(true, Ordering::SeqCst);
+        assert!(writer.flush(None, LONG));
+        let tried = tried.lock().unwrap();
+        assert!(
+            tried.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+            "an older text was tried after a newer one: {tried:?}"
+        );
+        let written: Vec<f32> = tried.iter().filter(|t| t.1).map(|t| t.0).collect();
+        assert_eq!(written, [6.0]);
+    }
+
+    /// Review of #525: a crash while the new file is being made leaves the old
+    /// `state.json` and `.bak` whole; the next save then replaces the leftovers.
+    #[test]
+    fn a_crash_while_writing_leaves_the_old_data_whole() {
+        let folder = temp_folder("crash-mid-write");
+        let path = folder.join("state.json");
+        save_once(&path, &marked_state(1.0));
+        // A second save makes the backup of the first: state.json is 2.0 now.
+        let backed = AtomicBool::new(false);
+        assert!(save_text(
+            &path,
+            &marked(2.0),
+            &AtomicBool::new(false),
+            &backed
+        ));
+        // The app died half way through the next save: half a text in the
+        // temporary file, half a copy in the backup's temporary file.
+        let half = marked(3.0);
+        std::fs::write(path.with_extension("json.tmp"), &half[..half.len() / 2]).unwrap();
+        std::fs::write(path.with_extension("json.bak.tmp"), &half[..half.len() / 3]).unwrap();
+        assert_eq!(load(&path).scale, 2.0);
+        let backup: State =
+            serde_json::from_slice(&std::fs::read(path.with_extension("json.bak")).unwrap())
+                .unwrap();
+        assert_eq!(backup.scale, 1.0);
+        // The next start writes over the leftovers.
+        assert!(save_text(
+            &path,
+            &marked(4.0),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false)
+        ));
+        assert_eq!(load(&path).scale, 4.0);
+        assert!(!path.with_extension("json.tmp").exists());
+        let backup: State =
+            serde_json::from_slice(&std::fs::read(path.with_extension("json.bak")).unwrap())
+                .unwrap();
+        assert_eq!(backup.scale, 2.0);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
