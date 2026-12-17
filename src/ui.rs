@@ -2496,7 +2496,11 @@ fn sparks(
             // the lead in the strip above.
             let x = board_middle(shown, repo, board_width).unwrap_or(slot.x + slot.width / 2.0);
             cheers.push(Cheer {
-                slot,
+                // The place it left is one plain card tall.
+                slot: iced::Rectangle {
+                    height: slot.height.min(CARD_H),
+                    ..slot
+                },
                 start,
                 end,
                 lead: iced::Point::new(x, 0.0),
@@ -3816,6 +3820,11 @@ fn plain_board<'a>(app: &'a App, project: &'a Project) -> El<'a> {
                 .iter()
                 .any(|c| c.id == card && c.marks.ended.is_some());
             if let Some(slot) = slot(from, card, false).filter(|_| ended && repos.contains(&repo)) {
+                // The place it left is one plain card tall.
+                let slot = iced::Rectangle {
+                    height: slot.height.min(CARD_H),
+                    ..slot
+                };
                 cheers.push(Cheer {
                     slot,
                     start,
