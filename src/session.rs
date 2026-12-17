@@ -692,21 +692,22 @@ fn turn_with(
                 }
             })),
             Err(_) => {
-                // The usual runner takes the process's token with it, so the
-                // turn has the same tools; it is revoked when the turn ends or
-                // is stopped (the stream is dropped).
-                // A process closed for want of a `result` took its token with
-                // it: the turn gets a new one.
+                // The usual runner gets a token of its own, with the same
+                // tools: a late call of the closed process still carries the
+                // old one and is refused, however late it connects (#363).
+                // It is revoked when the turn ends or is stopped (the stream
+                // is dropped). Only if no new one can be made does the turn
+                // take the process's token; with neither it uses the block.
                 let mut request = request;
-                let fresh = lock(&live.0.fresh).take();
-                let pass = live.take_pass().or_else(|| {
-                    let (make, block) = fresh?;
-                    let pass = make();
-                    if pass.is_none() {
-                        request.prompt = block;
-                    }
-                    pass
-                });
+                let (make, block) = lock(&live.0.fresh).take().unzip();
+                let own = live.take_pass();
+                // A new one drops (revokes) the process's token here.
+                let pass = make.and_then(|make| make()).or(own);
+                if pass.is_none()
+                    && let Some(block) = block
+                {
+                    request.prompt = block;
+                }
                 live.close();
                 let lost_tools = request.mcp.is_some() && pass.is_none();
                 match (&pass, bind) {
