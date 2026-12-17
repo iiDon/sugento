@@ -20,6 +20,7 @@ use std::ffi::{OsStr, OsString, c_void};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -464,7 +465,7 @@ unsafe fn write_dump(process: HANDLE, pid: u32, fault: usize, dumps: &Path) {
     }
     let _ = std::fs::create_dir_all(dumps);
     let path = dumps.join(dump_name(pid));
-    let Ok(file) = std::fs::File::create(&path) else {
+    let Ok(file) = create_dump(&path) else {
         return;
     };
     let info = MINIDUMP_EXCEPTION_INFORMATION {
@@ -492,7 +493,18 @@ unsafe fn write_dump(process: HANDLE, pid: u32, fault: usize, dumps: &Path) {
     }
 }
 
-/// Keeps the newest `KEEP_DUMPS` dumps.
+/// Live processes have distinct PIDs. While DbgHelp is writing, another
+/// launch or watcher must neither delete this file nor count it as complete.
+fn create_dump(path: &Path) -> std::io::Result<std::fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .share_mode(0)
+        .open(path)
+}
+
+/// Keeps the newest `KEEP_DUMPS` completed dumps of this executable.
 fn prune(dumps: &Path) {
     let Ok(entries) = std::fs::read_dir(dumps) else {
         return;
@@ -506,9 +518,16 @@ fn prune(dumps: &Path) {
                 .to_string_lossy()
                 .strip_prefix(&prefix)
                 .and_then(|rest| rest.strip_suffix(".dmp"))
-                .is_some_and(|pid| pid.parse::<u32>().is_ok())
+                .is_some_and(|pid| !pid.starts_with(['+', '0']) && pid.parse::<u32>().is_ok())
         })
-        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .filter_map(|entry| {
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let path = entry.path();
+            let file = std::fs::File::open(&path).ok()?;
+            Some((file.metadata().ok()?.modified().ok()?, path))
+        })
         .collect();
     for old in crate::last_run::beyond_newest(files, KEEP_DUMPS) {
         let _ = std::fs::remove_file(old);
@@ -524,9 +543,23 @@ fn pruning_leaves_unrelated_dumps_alone() {
     }
     let unrelated = dir.join("other.exe.1.dmp");
     std::fs::write(&unrelated, b"other").unwrap();
+    let lookalike = dir.join(format!("{}.+8.dmp", exe_name()));
+    std::fs::File::create(&lookalike)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let writing = dir.join(dump_name(9));
+    let file = create_dump(&writing).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
     prune(&dir);
     assert!(unrelated.exists());
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_DUMPS + 1);
+    assert!(lookalike.exists());
+    assert!(writing.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_DUMPS + 3);
+    drop(file);
+    prune(&dir);
+    assert!(!writing.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), KEEP_DUMPS + 2);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
